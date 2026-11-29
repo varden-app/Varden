@@ -425,6 +425,10 @@ async def setup_panel(body: SetupPanelBody, _: str = Depends(auth.require_user))
                 setattr(s, key, text)
     s.setup_completed = True
     manager.save_settings(s)
+    lobby = getattr(manager, "auth_lobby", None)
+    if body.language == "en" and lobby is not None and lobby.running:
+        with contextlib.suppress(Exception):
+            await lobby.reload()
     return {"ok": True, "settings": await get_settings("")}
 
 

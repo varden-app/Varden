@@ -1,6 +1,8 @@
 import asyncio
 import json
+import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -193,3 +195,76 @@ def test_dockerfile_oci_metadata_and_notices():
 
     arch_md = (root / "docs" / "architecture.md").read_text(encoding="utf-8")
     assert "Python 3.14" in arch_md and "Python 3.12" not in arch_md
+
+
+def test_render_server_toml_valid_and_configures_void_lobby_and_newer_clients():
+    for lang, expected_phrase in (("pl", "Wymagane logowanie"), ("en", "Login required")):
+        rendered = auth_lobby.render_server_toml(25999, lang)
+        cfg = tomllib.loads(rendered)
+
+        assert cfg["bind"] == "127.0.0.1:25999"
+        assert cfg["default_game_mode"] == "spectator"
+        assert cfg["fetch_player_skins"] is False
+        assert cfg["connection"] == {"allow_unsupported_versions": True}
+        assert cfg["world"] == {
+            "dimension": "overworld",
+            "spawn_position": [0.5, 320.0, 0.5],
+            "spawn_rotation": [0.0, 0.0],
+            "time": "midnight",
+            "boundaries": {"enabled": True, "min_y_pos": 200, "teleport_message": ""},
+            "experimental": {"lock_time": True},
+        }
+        assert cfg["fly"] == {"allow_flight": False, "flying": True, "flying_speed": 0.0}
+        assert cfg["commands"] == {"spawn": "", "fly": "", "fly_speed": "", "transfer": ""}
+        assert cfg["title"]["enabled"] is True
+        assert cfg["title"]["stay"] == 1000000
+        assert cfg["boss_bar"] == {
+            "enabled": True,
+            "title": cfg["boss_bar"]["title"],
+            "health": 1.0,
+            "color": "green",
+            "division": 0,
+        }
+        assert cfg["tab_list"]["enabled"] is True
+        assert cfg["tab_list"]["player_listed"] is False
+        assert cfg["forwarding"] == {"method": "NONE"}
+
+        assert expected_phrase in cfg["welcome_message"]
+        for field in (
+            cfg["welcome_message"],
+            cfg["action_bar"],
+            cfg["title"]["subtitle"],
+            cfg["boss_bar"]["title"],
+            cfg["tab_list"]["footer"],
+        ):
+            assert "/login" in field
+            assert "/register" in field
+            for raw_tag in ("<hasło>", "<powtórz>", "<password>", "<repeat>"):
+                assert raw_tag not in field
+
+
+def test_auth_lobby_ensure_writes_language_aware_server_toml(tmp_path, monkeypatch):
+    bin_file = tmp_path / "pico_limbo"
+    bin_file.write_text("elf-binary", encoding="utf-8")
+    monkeypatch.setattr(picolimbo, "LOCAL_OVERRIDE", str(bin_file))
+
+    lobby_dir = tmp_path / "auth-lobby"
+    session_file = tmp_path / "auth" / "sessions.db"
+    monkeypatch.setattr(auth_lobby, "AUTH_LOBBY_DIR", lobby_dir)
+    monkeypatch.setattr(auth_lobby, "SESSION_FILE", session_file)
+
+    async def scenario():
+        en_mgr = SimpleNamespace(settings=SimpleNamespace(default_language="en"))
+        lobby_en = auth_lobby.AuthLobby(manager=en_mgr)
+        await lobby_en._ensure()
+        cfg_en = tomllib.loads((lobby_dir / "server.toml").read_text(encoding="utf-8"))
+        assert "Login required" in cfg_en["welcome_message"]
+        assert cfg_en["connection"]["allow_unsupported_versions"] is True
+
+        lobby_pl = auth_lobby.AuthLobby(manager=None)
+        await lobby_pl._ensure()
+        cfg_pl = tomllib.loads((lobby_dir / "server.toml").read_text(encoding="utf-8"))
+        assert "Wymagane logowanie" in cfg_pl["welcome_message"]
+        assert session_file.is_file()
+
+    asyncio.run(scenario())
