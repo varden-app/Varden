@@ -53,6 +53,13 @@
       </section>
 
       <section class="card">
+        <div class="card-head"><HardDrive class="hi" /><h3>{{ $t('Limit miejsca na dysku') }}</h3></div>
+        <div class="card-body">
+          <DiskPicker v-model="j.disk_limit_mb" :used-bytes="info.disk_used" :free-bytes="info.disk_free" />
+        </div>
+      </section>
+
+      <section class="card">
         <div class="card-head"><Zap class="hi" /><h3>{{ $t('Optymalizacje JVM') }}</h3></div>
         <div class="card-body col" style="gap: 10px">
           <label v-for="p in presets" :key="p.id" class="preset" :class="{ active: j.flags_preset === p.id }">
@@ -105,9 +112,10 @@
 </template>
 <script setup>
 import { computed, inject, onMounted, ref } from 'vue'
-import { Coffee, MemoryStick, Cpu, Zap, Terminal, SquareTerminal, Copy, Save, AlertTriangle, Loader2, FileCode2, RotateCcw } from 'lucide-vue-next'
+import { Coffee, MemoryStick, Cpu, HardDrive, Zap, Terminal, SquareTerminal, Copy, Save, AlertTriangle, Loader2, FileCode2, RotateCcw } from 'lucide-vue-next'
 import RamPicker from '../../components/RamPicker.vue'
 import CpuPicker from '../../components/CpuPicker.vue'
+import DiskPicker from '../../components/DiskPicker.vue'
 import { api } from '../../api'
 import { toast, toastError } from '../../store'
 import { copyText } from '../../utils'

@@ -14,7 +14,6 @@ Java and Bedrock players, mods and plugins from Modrinth and CurseForge, live we
 **[GitHub Repository](https://github.com/Varden-app/Varden)** · **[Documentation](https://github.com/Varden-app/Varden/tree/main/docs)** · **[Installation Guide](https://github.com/Varden-app/Varden/blob/main/docs/installation.md)** · **[Report an Issue](https://github.com/Varden-app/Varden/issues)** · **[License](https://github.com/Varden-app/Varden/blob/main/LICENSE)**
 
 > **Note:** Varden is under active development. Back up your worlds before major updates.
-> *(Varden was previously called MineNode – existing `/data` volumes upgrade automatically, see [Upgrading from MineNode](https://github.com/Varden-app/Varden/blob/main/docs/installation.md#upgrading-from-minenode).)*
 
 ![Varden dashboard – servers, host resources and proxy](https://raw.githubusercontent.com/Varden-app/Varden/main/docs/screenshots/dashboard.webp)
 

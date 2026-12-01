@@ -1,0 +1,96 @@
+name: Bug report
+description: Something in Varden does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please search [existing issues](https://github.com/Varden-app/Varden/issues?q=is%3Aissue) first and update to the latest image.
+        **Security problems must not be reported here** – see [SECURITY.md](https://github.com/Varden-app/Varden/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug. What did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Server → Add-ons → Services
+        2. Enable …
+        3. Start the server
+        4. See error …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Varden version
+      description: Shown at the bottom of the sidebar (e.g. v1.0.0). Add the image tag if you know it.
+      placeholder: v1.0.0, zzabek/varden:latest pulled on 2026-12-01
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run Varden?
+      options:
+        - Docker Compose
+        - docker run
+        - Dockge / Portainer
+        - Local development (from source)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host system
+      placeholder: Ubuntu 24.04, x86_64, Docker 27
+  - type: input
+    id: server
+    attributes:
+      label: Server engine and Minecraft version
+      description: If the bug concerns a game server. Mention Bedrock, voice chat, player login or maps if they are enabled.
+      placeholder: Paper 26.3, Bedrock enabled
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Panel UI
+        - Server start / console
+        - Mods, plugins, modpacks
+        - Updates tab
+        - Proxy / domains / connecting
+        - Bedrock (Geyser)
+        - Player login (PicoLimbo)
+        - Voice chat
+        - Web map / public page
+        - Backups
+        - Installation / Docker
+        - Other
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Panel log (`docker logs varden --tail 200`) and/or the server console. **Remove secrets** – API keys, passwords, tokens, player IPs.
+      render: shell
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots and anything else
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed passwords, API keys and other secrets from what I posted.
+          required: true

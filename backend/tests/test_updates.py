@@ -258,3 +258,102 @@ def test_a_spigot_only_plugin_keeps_using_spigot_builds(monkeypatch):
     monkeypatch.setattr(net, "post_json", post_json)
     out = asyncio.run(content.find_updates(installed, content.LOADER_COMPAT["paper"], "1.21.4"))
     assert asked == [["spigot"]] and out["h"]["version_number"] == "1.1"
+
+
+# ---------------------------------------------------------------- server software (engine)
+
+def _engine_inst(engine="paper", loader="100", modpack=None, running=False, installed=True):
+    logs, calls = [], []
+    inst = SimpleNamespace(
+        cfg=SimpleNamespace(id="s1", name="Survival", type=engine, mc_version="26.3", modpack=modpack,
+                            loader_version=loader, launch="old-launch", installed=installed),
+        running=running, state="online" if running else "offline", panel_log=logs.append, logs=logs, calls=calls,
+        m=SimpleNamespace(save_server=lambda cfg: calls.append("save")))
+    inst.set_state = lambda s: setattr(inst, "state", s)
+    return inst
+
+
+@pytest.fixture
+def latest_build(monkeypatch):
+    found = {}
+
+    async def default_loader(engine, mc):
+        return found.get(engine)
+    monkeypatch.setattr(updates.providers, "default_loader", default_loader)
+    updates._engine_cache.clear()
+    return found
+
+
+def test_engine_update_is_offered_within_the_same_minecraft_version(latest_build):
+    latest_build.update({"paper": "120", "fabric": "0.18.1", "forge": "61.0.3"})
+    item = asyncio.run(updates._engine_items(_engine_inst("paper", "100"), False))[0]
+    assert item["kind"] == "engine" and item["title"] == "Paper" and item["prefix"] == "build "
+    assert item["version"] == "100" and item["latest"] == "120" and item["update_available"]
+    fabric = asyncio.run(updates._engine_items(_engine_inst("fabric", "0.17.2"), False))[0]
+    assert fabric["update_available"] and fabric["latest"] == "0.18.1"
+    # Forge: the recommended build is older than the installed one – never a downgrade
+    forge = asyncio.run(updates._engine_items(_engine_inst("forge", "61.0.7"), False))[0]
+    assert not forge["update_available"]
+
+
+def test_engine_of_vanilla_custom_and_modpacks(latest_build):
+    latest_build["fabric"] = "0.18.1"
+    assert asyncio.run(updates._engine_items(_engine_inst("vanilla", None), False)) == []
+    assert asyncio.run(updates._engine_items(_engine_inst("custom", None), False)) == []
+    item = asyncio.run(updates._engine_items(_engine_inst("fabric", "0.17.2", modpack={"name": "x"}), False))[0]
+    assert not item["update_available"] and "modpack" in item["skip"]
+
+
+def test_engine_update_restarts_a_running_server(monkeypatch):
+    inst = _engine_inst("paper", "100", running=True)
+    order = []
+
+    async def stop():
+        order.append("stop"); inst.running = False; inst.state = "offline"
+
+    async def install(eula, prepare):
+        order.append(f"install:{inst.cfg.loader_version}"); inst.cfg.launch = "new-launch"; inst.state = "offline"
+
+    async def start():
+        order.append("start")
+    tasks = []
+    inst.stop, inst._install, inst.start = stop, install, start
+    inst.spawn = tasks.append
+    updates.start_engine_update(inst, "120")
+    asyncio.run(tasks[0])
+    assert order == ["stop", "install:120", "start"]
+    assert inst.cfg.loader_version == "120" and inst.cfg.launch == "new-launch"
+
+
+def test_failed_engine_update_keeps_the_previous_build(monkeypatch):
+    inst = _engine_inst("paper", "100", running=False)
+
+    async def install(eula, prepare):
+        inst.state = "offline"  # _install logs the error itself and leaves launch unset
+    tasks = []
+    inst._install, inst.spawn = install, tasks.append
+    updates.start_engine_update(inst, "120")
+    assert inst.state == "installing"
+    asyncio.run(tasks[0])
+    assert inst.cfg.loader_version == "100" and inst.cfg.launch == "old-launch"
+    assert any("nie został zaktualizowany" in line for line in inst.logs)
+
+
+def test_apply_runs_the_engine_update_last(monkeypatch):
+    inst = _engine_inst("paper", "100", running=True)
+    order = []
+
+    async def server_updates(inst, refresh=False):
+        return {"items": [
+            {"id": "engine", "kind": "engine", "title": "Paper", "version": "100", "latest": "120", "update_available": True},
+            {"id": "plugin:a.jar", "kind": "plugin", "title": "A", "version": "1", "latest": "2", "update_available": True},
+        ]}
+
+    async def apply_one(inst, item, key):
+        order.append(item["id"])
+    monkeypatch.setattr(updates, "server_updates", server_updates)
+    monkeypatch.setattr(updates, "_apply_one", apply_one)
+    monkeypatch.setattr(updates, "start_engine_update", lambda inst, latest: order.append(f"engine:{latest}"))
+    r = asyncio.run(updates.apply(inst))
+    assert order == ["plugin:a.jar", "engine:120"]
+    assert r["engine_started"] and not r["restart_required"]  # the engine update restarts the server anyway

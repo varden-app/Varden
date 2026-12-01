@@ -6,7 +6,7 @@
         <div class="sub">{{ $t('Panel pobierze pliki serwera i odpowiednią wersję Javy automatycznie.') }}</div>
       </div>
       <button class="btn" :disabled="busy" @click="$refs.packInput.click()"><Upload /> {{ $t('Importuj .vardenpack') }}</button>
-      <input ref="packInput" type="file" accept=".vardenpack,.minenodepack" hidden @change="importPack" />
+      <input ref="packInput" type="file" accept=".vardenpack" hidden @change="importPack" />
       <router-link to="/modpacks" class="btn"><Package /> {{ $t('Zamiast tego: modpack') }}</router-link>
     </div>
 
@@ -62,6 +62,10 @@
               <label>{{ $t('Limit CPU') }}</label>
               <CpuPicker v-model="form.java.cpu_limit_percent" :cpu-count="sys?.cpu_count" :backend="sys?.cpu_limit_backend" />
             </div>
+            <div class="field">
+              <label>{{ $t('Limit miejsca na dysku') }}</label>
+              <DiskPicker v-model="form.java.disk_limit_mb" :free-bytes="sys?.disk_free" />
+            </div>
             <label class="eula">
               <input v-model="form.eula" type="checkbox" />
               <span>{{ $t('Akceptuję') }} <a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener">Minecraft EULA</a>{{ $t('. Jest to wymagane przez Mojang do uruchomienia serwera.') }}</span>
@@ -93,6 +97,7 @@
             <dt v-if="!['vanilla', 'custom'].includes(form.type)">{{ $t('Loader/build') }}</dt><dd v-if="!['vanilla', 'custom'].includes(form.type)" class="mono">{{ form.loader_version || $t('najnowszy') }}</dd>
             <dt>RAM</dt><dd>{{ formatMB(form.java.max_ram_mb) }}</dd>
             <dt>{{ $t('Limit CPU') }}</dt><dd>{{ form.java.cpu_limit_percent ? `${form.java.cpu_limit_percent}%` : $t('bez limitu') }}</dd>
+            <dt>{{ $t('Limit dysku') }}</dt><dd>{{ form.java.disk_limit_mb ? `${+(form.java.disk_limit_mb / 1024).toFixed(2)} GB` : $t('bez limitu') }}</dd>
             <dt>{{ $t('Gracze') }}</dt><dd>{{ $t('{n} · {mode}', { n: opts.max_players, mode: $t(opts.online_mode ? 'premium' : opts.auth_enabled ? 'z logowaniem' : 'bez weryfikacji') }) }}</dd>
             <dt v-if="opts.bedrock">Bedrock</dt><dd v-if="opts.bedrock">{{ $t('tak') }}</dd>
             <dt>{{ $t('Świat') }}</dt><dd>{{ worldSummary }}</dd>
@@ -117,6 +122,7 @@ import VersionPicker from '../components/VersionPicker.vue'
 import DomainAddon from '../components/DomainAddon.vue'
 import RamPicker from '../components/RamPicker.vue'
 import CpuPicker from '../components/CpuPicker.vue'
+import DiskPicker from '../components/DiskPicker.vue'
 import EngineIcon from '../components/EngineIcon.vue'
 import WorldgenPicker from '../components/WorldgenPicker.vue'
 import CreateSettings from '../components/CreateSettings.vue'
@@ -134,7 +140,7 @@ const busy = ref(false)
 const subTouched = ref(false)
 const form = reactive({
   type: 'paper', mc_version: '', loader_version: null, name: '', subdomain: '', domain: null, eula: false,
-  java: { min_ram_mb: 2048, max_ram_mb: 4096, cpu_limit_percent: null, flags_preset: 'aikar', extra_jvm_args: '', extra_server_args: '' },
+  java: { min_ram_mb: 2048, max_ram_mb: 4096, cpu_limit_percent: null, disk_limit_mb: null, flags_preset: 'aikar', extra_jvm_args: '', extra_server_args: '' },
 })
 const autoSub = computed(() => slugify(form.name))
 const address = computed(() => {

@@ -33,8 +33,6 @@
 
 > [!NOTE]
 > Varden is under active development. Back up your worlds (the panel can do it for you) before big updates.
->
-> **Varden was previously called MineNode.** Existing installations keep working – see [Upgrading from MineNode](docs/installation.md#upgrading-from-minenode).
 
 ## Why Varden?
 
@@ -51,6 +49,7 @@
 - Live console, CPU/RAM charts, start / stop / restart / kill, autostart, crash auto-restart, daily restart
 - Start on join and auto-stop when nobody is online
 - `server.properties` editor, RAM and JVM flags (Aikar / ZGC), WYSIWYG MOTD editor with a server-list preview
+- Optional per-server CPU limit and disk space limit – both off by default
 - File manager with upload, editing, unzip and download of the whole server as one ZIP
 - Whitelist (with "who tried to join"), OPs, kicks and bans
 
@@ -59,7 +58,7 @@
 - Modpack import: Modrinth `.mrpack` and CurseForge
 - Datapacks and resource packs from Modrinth, CurseForge or upload
 - Compatibility check of every jar against the game version and loader
-- **Updates tab**: update everything per server with one click or item by item. Versions always come from Modrinth, and files uploaded by players are never changed
+- **Updates tab**: update everything per server with one click or item by item – the server software (Paper, Purpur, Fabric, Quilt, Forge, NeoForge builds) as well as plugins, mods, datapacks and resource packs. Add-on versions always come from Modrinth, and files uploaded by players are never changed
 
 **Players and networking**
 - One shared port `25565` for all servers, routed by subdomain; several main domains and custom aliases
@@ -205,7 +204,7 @@ None of the game servers, plugins or mods are stored in this repository: Varden 
 
 Varden is made by **Bernard Wieczorek** and **Piotr Janaszak**.
 
-Found a bug or have an idea? [Open an issue](https://github.com/Varden-app/Varden/issues).
+Found a bug or have an idea? [Open an issue](https://github.com/Varden-app/Varden/issues/new/choose). Want to help? Read [CONTRIBUTING.md](CONTRIBUTING.md) – it explains how to report bugs and send pull requests. Security problems: see [SECURITY.md](SECURITY.md).
 
 ## License
 

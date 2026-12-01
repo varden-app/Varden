@@ -46,11 +46,16 @@ def test_public_stats_empties_hidden_lists(tmp_path, monkeypatch):
     assert stats["online"] == []
     assert stats["offline"] == []
     assert stats["chat"] == []
-    assert stats["public_page"] == {
+    page = stats["public_page"]
+    assert {k: page[k] for k in ("enabled", "online_players", "join_guide", "chat", "recent_players",
+                                 "online_count", "history_players", "start_button", "player_stats")} == {
         "enabled": True, "online_players": False, "join_guide": True, "chat": False,
         "recent_players": False, "online_count": True, "history_players": True, "start_button": True,
         "player_stats": True,
     }
+    assert page["deaths"] is True and page["chat_history"] == 50
+    assert all(page["stats_tiles"].values()) and len(page["stats_tiles"]) == 8
+    assert all(page["stats_sections"].values()) and len(page["stats_sections"]) == 8
     assert [p["name"] for p in stats["online"]] == []
 
 

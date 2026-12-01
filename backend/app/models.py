@@ -20,11 +20,12 @@ class JavaConfig(BaseModel):
     min_ram_mb: int = Field(default=1024, ge=256, le=1024 * 512)
     max_ram_mb: int = Field(default=4096, ge=512, le=1024 * 512)
     cpu_limit_percent: Optional[int] = Field(default=None, ge=10, le=6400)  # None -> unlimited; 100 = 1 core
+    disk_limit_mb: Optional[int] = Field(default=None, ge=256, le=64 * 1024 * 1024)  # server folder; None -> unlimited
     flags_preset: FlagsPreset = "aikar"
     extra_jvm_args: str = ""
     extra_server_args: str = ""
 
-    @field_validator("cpu_limit_percent", mode="before")
+    @field_validator("cpu_limit_percent", "disk_limit_mb", mode="before")
     @classmethod
     def _norm_cpu_limit(cls, v):
         if v is None or (isinstance(v, str) and v.strip() in ("", "0")) or (not isinstance(v, bool) and v == 0):
@@ -74,6 +75,16 @@ class WebMapSettings(BaseModel):
         return val
 
 
+STATS_TILES = ("play_time", "deaths", "mob_kills", "player_kills", "distance", "blocks_mined", "time_since_death",
+               "jumps")
+STATS_SECTIONS = ("mined", "crafted", "killed", "killed_by", "used", "broken", "picked_up", "dropped")
+CHAT_HISTORY_CHOICES = (50, 100, 250, 500, 1000, 0)  # 0 = the whole history, loaded 50 at a time
+
+
+def _all_on(keys: tuple[str, ...]) -> dict[str, bool]:
+    return {k: True for k in keys}
+
+
 class PublicPageSettings(BaseModel):
     """What the public /<subdomain>/stats page shows (the server's "Panel publiczny" tab)."""
     enabled: bool = True  # the whole page; turning it off makes the stats API refuse to answer
@@ -85,6 +96,26 @@ class PublicPageSettings(BaseModel):
     history_players: bool = True  # the "players in history" tile
     start_button: bool = True  # visitors may start the server from the public page
     player_stats: bool = True  # clicking a player shows their world statistics (1.13+)
+    deaths: bool = True  # the death counter next to players in the online / recent lists
+    stats_tiles: dict[str, bool] = Field(default_factory=lambda: _all_on(STATS_TILES))  # the 8 numbers on top
+    stats_sections: dict[str, bool] = Field(default_factory=lambda: _all_on(STATS_SECTIONS))  # "Most mined"…
+    chat_history: int = 50  # how many of the newest chat messages visitors can read; 0 = all of them
+
+    @field_validator("stats_tiles", "stats_sections", mode="before")
+    @classmethod
+    def _complete_toggles(cls, v, info):
+        keys = STATS_TILES if info.field_name == "stats_tiles" else STATS_SECTIONS
+        given = v if isinstance(v, dict) else {}
+        return {k: bool(given.get(k, True)) for k in keys}
+
+    @field_validator("chat_history", mode="before")
+    @classmethod
+    def _chat_history_choice(cls, v):
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            return 50
+        return v if v in CHAT_HISTORY_CHOICES else 50
 
 
 class LodSettings(BaseModel):

@@ -53,7 +53,7 @@
           <div class="card-body">
             <div v-if="!s.players?.length" class="muted small">{{ $t('Nikt nie gra.') }}</div>
             <div v-else class="row wrap" style="gap: 8px">
-              <span v-for="p in s.players" :key="p" class="player"><img :src="`https://mc-heads.net/avatar/${p}/24`" alt="" referrerpolicy="no-referrer" />{{ p }}<span v-if="pings[p] != null" class="pms" :class="pingClass(pings[p])" :title="$t('Opóźnienie połączenia, odświeżane co 30 s')">{{ pings[p] }} ms</span></span>
+              <span v-for="p in s.players" :key="p" class="player"><img :src="`/api/servers/${s.id}/head/${encodeURIComponent(p)}?size=24`" alt="" referrerpolicy="no-referrer" />{{ p }}<span v-if="pings[p] != null" class="pms" :class="pingClass(pings[p])" :title="$t('Opóźnienie połączenia, odświeżane co 30 s')">{{ pings[p] }} ms</span></span>
             </div>
           </div>
         </div>
@@ -67,7 +67,7 @@
             <dt>{{ $t('Tryb online') }}</dt><dd>{{ s.online_mode ? $t('tak (konta premium)') : $t('nie (offline/cracked)') }}</dd>
             <dt>{{ $t('Whitelista') }}</dt><dd>{{ s.whitelist ? $t('włączona') : $t('wyłączona') }}</dd>
             <dt>{{ $t('Port wewnętrzny') }}</dt><dd class="mono">{{ s.internal_port }}</dd>
-            <dt>{{ $t('Rozmiar na dysku') }}</dt><dd class="num">{{ disk != null ? formatBytes(disk) : '…' }}</dd>
+            <dt>{{ $t('Rozmiar na dysku') }}</dt><dd class="num">{{ disk != null ? formatBytes(disk) : '…' }}<template v-if="diskLimit"> / {{ formatBytes(diskLimit) }}</template></dd>
           </dl>
         </div>
       </div>
@@ -89,6 +89,7 @@ const { pings } = usePlayerPings(() => s.value.id, () => s.value.players)
 const running = computed(() => ['online', 'starting', 'stopping'].includes(s.value.state))
 const now = ref(Date.now() / 1000)
 const disk = ref(null)
+const diskLimit = ref(null)
 const cpuCount = ref(1)
 const windowSec = 900
 const windowLabel = '15 min'
@@ -99,7 +100,7 @@ const tail = computed(() => live.console.slice(-14))
 let t
 onMounted(async () => {
   t = setInterval(() => (now.value = Date.now() / 1000), 1000)
-  try { const st = await api.get(`/servers/${s.value.id}/stats`); disk.value = st.disk; cpuCount.value = st.cpu_count } catch {}
+  try { const st = await api.get(`/servers/${s.value.id}/stats`); disk.value = st.disk; diskLimit.value = st.disk_limit; cpuCount.value = st.cpu_count } catch {}
 })
 onUnmounted(() => clearInterval(t))
 </script>

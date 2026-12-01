@@ -347,9 +347,33 @@ def _raw_stats(inst: "ServerInstance", wanted: set[str]) -> dict[str, dict]:
     return players
 
 
-def _top(category: dict[str, int], limit: int = 8) -> list[dict]:
-    items = sorted(category.items(), key=lambda kv: kv[1], reverse=True)
+TOP_LIMIT = 2000  # whole lists go to the page (it shows the top 8 and searches the rest); a sane cap
+
+
+def _top(category: dict[str, int], limit: int = TOP_LIMIT) -> list[dict]:
+    items = sorted(((k, v) for k, v in category.items() if isinstance(v, (int, float)) and not isinstance(v, bool)),
+                   key=lambda kv: kv[1], reverse=True)
     return [{"id": key, "count": value} for key, value in items[:limit] if value]
+
+
+# Keys of the summary numbers, matching PublicPageSettings.stats_tiles.
+TILE_FIELDS = {
+    "play_time": ("play_time_seconds", "play_time_hours"), "deaths": ("deaths",), "mob_kills": ("mob_kills",),
+    "player_kills": ("player_kills",), "distance": ("distance_km",), "blocks_mined": ("blocks_mined",),
+    "time_since_death": ("time_since_death_seconds",), "jumps": ("jumps",),
+}
+
+
+def filter_for_page(data: dict, tiles: dict[str, bool], sections: dict[str, bool]) -> dict:
+    """Drop what the owner hid on the public page – hidden numbers are not sent at all."""
+    out = dict(data)
+    for tile, fields in TILE_FIELDS.items():
+        if not tiles.get(tile, True):
+            for field in fields:
+                out.pop(field, None)
+    out["top"] = {k: v for k, v in (data.get("top") or {}).items() if sections.get(k, True)}
+    out["tiles"] = [t for t in TILE_FIELDS if tiles.get(t, True)]
+    return out
 
 
 def _normalize(stats: dict[str, dict[str, int]]) -> dict:

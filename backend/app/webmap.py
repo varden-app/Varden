@@ -25,7 +25,7 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
-from . import content, legacy, squaremap
+from . import content, squaremap
 from .managedjar import ManagedJar, github_release_asset, mc_tuple
 from .modpacks import ModpackError
 from .store import atomic_write_text
@@ -178,7 +178,6 @@ def dynmap_write_config(inst: "ServerInstance") -> None:
     tdir = d / "templates"
     tdir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(tdir / "custom-varden.txt", _dynmap_templates(wm.render_3d))
-    (tdir / f"custom-{legacy.OLD}.txt").unlink(missing_ok=True)  # same templates under the pre-rename name
 
 
 # ====================================================================== BlueMap
@@ -486,16 +485,14 @@ async def disable(inst: "ServerInstance") -> None:
 
 
 def _consume_bluemap_force_update(inst: "ServerInstance") -> bool:
-    markers = [bluemap_dir(inst) / name for name in (_BLUEMAP_FORCE_UPDATE_MARKER, f".{legacy.OLD}-force-update")]
-    found = False
-    for marker in markers:
-        if marker.is_file():
-            found = True
-            try:
-                marker.unlink()
-            except OSError:
-                pass
-    return found
+    marker = bluemap_dir(inst) / _BLUEMAP_FORCE_UPDATE_MARKER
+    if not marker.is_file():
+        return False
+    try:
+        marker.unlink()
+    except OSError:
+        pass
+    return True
 
 
 def _start_bluemap_full_render(inst: "ServerInstance") -> None:

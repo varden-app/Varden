@@ -39,7 +39,7 @@
           <button :class="{ active: view === 'list' }" :title="$t('Lista')" @click="view = 'list'"><List /></button>
         </div>
         <button class="btn" @click="$refs.packInput.click()"><Upload /> {{ $t('Importuj .vardenpack') }}</button>
-        <input ref="packInput" type="file" accept=".vardenpack,.minenodepack" hidden @change="importPack" />
+        <input ref="packInput" type="file" accept=".vardenpack" hidden @change="importPack" />
         <router-link to="/modpacks" class="btn"><Package /> {{ $t('Importuj modpack') }}</router-link>
         <router-link to="/new" class="btn primary"><Plus /> {{ $t('Nowy serwer') }}</router-link>
       </div>
@@ -96,7 +96,7 @@ import { toast, toastError } from '../store'
 import { ENGINE_META, compact, copyText, formatBytes, formatMB, stateTone } from '../utils'
 
 const read = (k, d) => { try { return localStorage.getItem(k) || d } catch { return d } }
-const view = ref(read('varden-dash-view', read('minenode-dash-view', 'grid')))
+const view = ref(read('varden-dash-view', 'grid'))
 
 const sys = ref(null)
 const now = ref(Date.now() / 1000)

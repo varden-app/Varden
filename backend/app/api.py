@@ -18,20 +18,22 @@ from typing import Any, Literal, Optional
 
 import psutil
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from urllib.parse import quote
+
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 from starlette.websockets import WebSocketDisconnect
 
 from . import storage as storage_mod
-from . import bedrock_compat, datapacks as dpacks, legacy, packs, worldgen
+from . import bedrock_compat, datapacks as dpacks, packs, worldgen
 from . import auth, auth_sessions, content, files, java as javamod, modpacks, players as pl, providers, resourcepacks as rpacks, voice
-from . import chunky, cpulimit, itemicons, lod, playerstats, skins, squaremap, updates, webmap
+from . import chunky, cpulimit, disklimit, itemicons, lod, playerstats, skins, squaremap, updates, webmap
 from .models import ChunkySettings
 from .backups import safe_extract
 from .config import BEDROCK_PORT, DATA_DIR, PANEL_PORT, PROXY_PORT, SECURE_COOKIES, TMP_DIR, VERSION, CURSEFORGE_API_KEY_ENV
 from .manager import Manager, ServerError, ServerInstance
-from .models import BackupSchedule, HOSTNAME_RE, JavaConfig, ModpackInfo, PanelSettings, PublicPageSettings, SERVER_TEXTS_EN, ServerConfig, ServerType, SERVER_TYPES, WebMapSettings
+from .models import CHAT_HISTORY_CHOICES, BackupSchedule, HOSTNAME_RE, JavaConfig, ModpackInfo, PanelSettings, PublicPageSettings, SERVER_TEXTS_EN, ServerConfig, ServerType, SERVER_TYPES, WebMapSettings
 from .properties import MANAGED_KEYS, read_properties, update_properties
 
 router = APIRouter(prefix="/api")
@@ -58,7 +60,8 @@ def run_errors(fn):
     async def wrapper(*a, **kw):
         try:
             return await fn(*a, **kw)
-        except (ServerError, modpacks.ModpackError, packs.PackError, worldgen.WorldgenError, ValueError) as exc:
+        except (ServerError, modpacks.ModpackError, packs.PackError, worldgen.WorldgenError, disklimit.DiskLimitError,
+                ValueError) as exc:
             raise HTTPException(400, str(exc))
         except ValidationError as exc:
             raise HTTPException(422, "; ".join(e["msg"] for e in exc.errors()))
@@ -103,7 +106,7 @@ def _set_cookie(resp: Response, token: str) -> None:
 
 @router.get("/auth/state")
 async def auth_state(request: Request):
-    user = auth.verify_token(auth.session_token(request.cookies))
+    user = auth.verify_token(request.cookies.get(auth.COOKIE))
     m = globals().get("manager")  # injected by main; absent in some tests
     settings = m.settings if m else None
     if auth.setup_required():
@@ -135,9 +138,8 @@ async def auth_login(body: Credentials, request: Request, response: Response):
 
 @router.post("/auth/logout")
 async def auth_logout(request: Request, response: Response):
-    auth.revoke_token(auth.session_token(request.cookies))
+    auth.revoke_token(request.cookies.get(auth.COOKIE))
     response.delete_cookie(auth.COOKIE, path="/")
-    response.delete_cookie(auth.OLD_COOKIE, path="/")
     return {"ok": True}
 
 
@@ -730,7 +732,7 @@ async def import_server(
 ):
     """Import a complete server into a new instance."""
     filename = Path(file.filename or "server.vardenpack").name
-    if not legacy.is_pack_name(filename):
+    if not filename.lower().endswith(".vardenpack"):
         raise HTTPException(400, "Wybierz plik z rozszerzeniem .vardenpack")
     dest = TMP_DIR / f"import-{int(time.time() * 1000)}-{filename}"
     try:
@@ -789,7 +791,8 @@ async def create_from_modpack(body: CreateModpack, _: str = Depends(auth.require
 @run_errors
 async def create_from_upload(
     file: UploadFile = File(...), name: str = Form(...), subdomain: str = Form(""), domain: str = Form(""),
-    max_ram_mb: int = Form(4096), cpu_limit_percent: Optional[int] = Form(None), eula: bool = Form(False),
+    max_ram_mb: int = Form(4096), cpu_limit_percent: Optional[int] = Form(None),
+    disk_limit_mb: Optional[int] = Form(None), eula: bool = Form(False),
     _: str = Depends(auth.require_user),
 ):
     if not eula:
@@ -800,7 +803,8 @@ async def create_from_upload(
     if not zipfile.is_zipfile(dest):
         dest.unlink(missing_ok=True)
         raise HTTPException(400, "Plik nie jest archiwum ZIP/.mrpack")
-    java = JavaConfig(max_ram_mb=max_ram_mb, min_ram_mb=min(1024, max_ram_mb), cpu_limit_percent=cpu_limit_percent)
+    java = JavaConfig(max_ram_mb=max_ram_mb, min_ram_mb=min(1024, max_ram_mb), cpu_limit_percent=cpu_limit_percent,
+                      disk_limit_mb=disk_limit_mb)
     inst = manager.create(name=name, type="vanilla", mc_version="?", loader_version=None,
                           subdomain=_unique_subdomain(subdomain or None, name), java=java.model_dump(),
                           modpack=ModpackInfo(source="file", name=file.filename or name).model_dump())
@@ -933,7 +937,8 @@ async def reinstall(sid: str, body: ReinstallBody, _: str = Depends(auth.require
 async def stats(sid: str, _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
     size = await asyncio.to_thread(dir_size, inst.dir) if inst.dir.exists() else 0
-    return {"history": list(inst.stats), "disk": size, "cpu_count": psutil.cpu_count() or 1}
+    return {"history": list(inst.stats), "disk": size, "disk_limit": disklimit.limit_bytes(inst),
+            "cpu_count": psutil.cpu_count() or 1}
 
 
 @router.get("/servers/{sid}/startup")
@@ -955,6 +960,8 @@ async def startup_info(sid: str, _: str = Depends(auth.require_user)):
         "allocated_other": sum(i.cfg.java.max_ram_mb for i in manager.instances.values() if i.cfg.id != sid) * 1048576,
         "cpu_count": psutil.cpu_count() or 1,
         "cpu_limit_backend": cpulimit.backend_mode(),
+        "disk_used": await asyncio.to_thread(disklimit.usage, inst.dir, 30) if inst.dir.exists() else 0,
+        "disk_free": shutil.disk_usage(DATA_DIR).free,
     }
 
 
@@ -1453,6 +1460,10 @@ async def files_write(sid: str, body: WriteBody, _: str = Depends(auth.require_u
 async def files_upload(sid: str, path: str = Form(""), files_: list[UploadFile] = File(..., alias="files"),
                        _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
+    try:
+        disklimit.ensure_room(inst, sum(up.size or 0 for up in files_))
+    except disklimit.DiskLimitError as exc:
+        raise HTTPException(400, str(exc))
     target_dir = files.resolve(inst.dir, path)
     target_dir.mkdir(parents=True, exist_ok=True)
     saved = []
@@ -1465,6 +1476,7 @@ async def files_upload(sid: str, path: str = Form(""), files_: list[UploadFile] 
         with open(dest, "wb") as fh:
             await asyncio.to_thread(shutil.copyfileobj, up.file, fh, 1024 * 1024)
         saved.append(rel_name)
+    disklimit.forget(inst.dir)
     return {"ok": True, "saved": saved}
 
 
@@ -1525,12 +1537,14 @@ async def files_extract(sid: str, body: PathBody, _: str = Depends(auth.require_
 
     def work():
         with zipfile.ZipFile(p) as zf:
+            disklimit.ensure_room(inst, sum(i.file_size for i in zf.infolist()))
             safe_extract(zf, p.parent)
 
     try:
         await asyncio.to_thread(work)
-    except ValueError as exc:
+    except (ValueError, disklimit.DiskLimitError) as exc:
         raise HTTPException(400, str(exc))
+    disklimit.forget(inst.dir)
     return {"ok": True}
 
 
@@ -1596,7 +1610,7 @@ async def server_ws(ws: WebSocket, sid: str):
     if not user or not inst:
         await ws.close(code=4401 if not user else 4404)
         return
-    token = auth.session_token(ws.cookies)
+    token = ws.cookies.get(auth.COOKIE)
 
     def session_ok() -> bool:
         # Logout elsewhere, a password change or a deleted account must end an open console too.
@@ -1689,6 +1703,7 @@ class ContentInstall(BaseModel):
 @run_errors
 async def content_install(sid: str, body: ContentInstall, _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
+    disklimit.ensure_room(inst)
     ins = content.Installer(inst, cf_key())
     if body.source == "modrinth":
         await ins.modrinth(body.project_id, body.version_id)
@@ -1777,6 +1792,7 @@ async def dp_list(sid: str, _: str = Depends(auth.require_user)):
 @run_errors
 async def dp_upload(sid: str, file: UploadFile = File(...), _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
+    disklimit.ensure_room(inst, file.size or 0)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     tmp = TMP_DIR / f"dp-upload-{uuid.uuid4().hex}.zip"
     size = 0
@@ -1800,6 +1816,7 @@ class DpInstall(BaseModel):
 @run_errors
 async def dp_install(sid: str, body: DpInstall, _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
+    disklimit.ensure_room(inst)
     return await dpacks.install_modrinth(inst, body.project_id) | {"restart_required": inst.running}
 
 
@@ -1871,6 +1888,7 @@ async def rp_list(sid: str, _: str = Depends(auth.require_user)):
 @run_errors
 async def rp_upload(sid: str, file: UploadFile = File(...), name: str = Form(""), _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
+    disklimit.ensure_room(inst, file.size or 0)
     tmp = TMP_DIR / f"rp-upload-{int(time.time() * 1000)}.zip"
     with open(tmp, "wb") as fh:
         await asyncio.to_thread(shutil.copyfileobj, file.file, fh, 1024 * 1024)
@@ -1889,6 +1907,7 @@ class RpInstall(BaseModel):
 @run_errors
 async def rp_install(sid: str, body: RpInstall, _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
+    disklimit.ensure_room(inst)
     if body.source == "modrinth":
         return await rpacks.install_modrinth(inst, body.project_id, body.version_id)
     if not cf_key():
@@ -2016,7 +2035,7 @@ def _public_stats(inst: ServerInstance) -> dict:
     known = inst.players_store.data.get("known", {})
     online_names = sorted(inst.online, key=str.lower)
     online_keys = {name.lower() for name in online_names}
-    deaths = playerstats.death_counts(inst, known, online_names)
+    deaths = playerstats.death_counts(inst, known, online_names) if page.deaths else {}
     online = []
     proxy = getattr(manager, "proxy", None)
     pings = proxy.player_pings(inst.cfg.id) if proxy else {}  # measured now; None for Bedrock/loopback
@@ -2024,10 +2043,10 @@ def _public_stats(inst: ServerInstance) -> dict:
         entry = known.get(name.lower(), {})
         online.append({"name": name, "uuid": entry.get("uuid"), "ping": pings.get(name.lower()),
                        "joined_at": inst.online.get(name), "last_seen": entry.get("last_seen"),
-                       "deaths": deaths.get(name.lower(), 0)})
+                       "deaths": deaths.get(name.lower(), 0) if page.deaths else None})
     offline = [
         {"name": entry.get("name", key), "uuid": entry.get("uuid"), "last_seen": entry.get("last_seen") or 0,
-         "deaths": deaths.get(key, 0)}
+         "deaths": deaths.get(key, 0) if page.deaths else None}
         for key, entry in known.items() if key not in online_keys
     ]
     offline.sort(key=lambda p: p["last_seen"], reverse=True)
@@ -2049,7 +2068,7 @@ def _public_stats(inst: ServerInstance) -> dict:
         # Hidden lists are emptied here, not only in the browser: a disabled section must not leak data.
         "online": online if page.online_players else [],
         "offline": offline[:200] if page.recent_players else [],
-        "chat": list(getattr(inst, "chat", [])) if page.chat else [],
+        "chat": list(getattr(inst, "chat", []))[-(page.chat_history or 10 ** 9):] if page.chat else [],
         "players": {"online": len(online), "offline": len(offline), "known": len(online) + len(offline),
                     "max": _public_max_players(inst)},
         "public_page": page.model_dump(),
@@ -2070,6 +2089,62 @@ def _public_lod(inst: ServerInstance) -> dict:
     cfg = getattr(inst.cfg, "lod", None)
     mods = [key for key in ("distant_horizons", "voxy") if cfg and getattr(cfg, key) and lod.supported(inst, key)]
     return {"mods": mods}
+
+
+def chat_page(entries: list, history: int, before: Optional[float], skip: int, limit: int) -> dict:
+    """Older chat messages for the public page: up to ``limit`` messages older than the cursor.
+
+    The cursor is the time of the oldest message the visitor has plus how many messages with exactly
+    that time they already have (several lines can share one second). ``history`` caps how far back
+    visitors may read (0 = everything in the logs)."""
+    if history:
+        entries = entries[-history:]
+    if before is not None:
+        same = [e for e in entries if e[0] == before]
+        entries = [e for e in entries if e[0] < before] + same[:max(0, len(same) - max(0, skip))]
+    chunk = entries[-limit:]
+    return {"messages": [{"t": t, "name": name, "text": text} for t, name, text in chunk],
+            "more": len(entries) > len(chunk)}
+
+
+@public_router.get("/api/public/servers/{key}/chat")
+async def public_chat_history(key: str, before: Optional[float] = None, skip: int = 0, limit: int = 50):
+    """Older chat messages, loaded 50 at a time while the visitor scrolls up."""
+    inst = _public_inst(key)
+    page = getattr(inst.cfg, "public_page", None) or PublicPageSettings()
+    if not page.enabled or not page.chat:
+        return JSONResponse({"detail": "Czat jest wyłączony."}, status_code=403, headers={"Cache-Control": "no-store"})
+    entries = await asyncio.to_thread(inst.chat_archive)
+    body = chat_page(entries, page.chat_history, before, skip, max(1, min(100, limit)))
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+async def _head_response(inst, name: str, size: int):
+    """A player's head: the SkinsRestorer skin when the player has one, otherwise mc-heads.net by name."""
+    size = max(8, min(256, size))
+    if not skins.HEAD_NAME_RE.match(name):
+        raise HTTPException(400, "Niepoprawny nick gracza")
+    png = None
+    with contextlib.suppress(Exception):  # an unreachable texture server must not break the page
+        png = await skins.head_png(inst, name, size)
+    if png:
+        return Response(png, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+    return RedirectResponse(f"https://mc-heads.net/avatar/{quote(name)}/{size}", status_code=302,
+                            headers={"Cache-Control": "public, max-age=300"})
+
+
+@public_router.get("/api/public/servers/{key}/head/{name}")
+async def public_player_head(key: str, name: str, size: int = 40):
+    inst = _public_inst(key)
+    page = getattr(inst.cfg, "public_page", None) or PublicPageSettings()
+    if not page.enabled:
+        raise HTTPException(403, "Publiczna strona jest wyłączona.")
+    return await _head_response(inst, name, size)
+
+
+@router.get("/servers/{sid}/head/{name}")
+async def player_head(sid: str, name: str, size: int = 32, _: str = Depends(auth.require_user)):
+    return await _head_response(inst_or_404(sid), name, size)
 
 
 @public_router.get("/api/public/servers/{key}/stats")
@@ -2132,6 +2207,8 @@ async def public_player_stats(key: str, player_uuid: str):
             await inst.send_command("save-all", echo=False)
             await asyncio.sleep(0.35)
     data = await asyncio.to_thread(playerstats.player_stats, inst, canonical)
+    if data:
+        data = playerstats.filter_for_page(data, page.stats_tiles, page.stats_sections)
     if not data:
         log.info("Brak statystyk gracza %s na serwerze %s (skanowane katalogi: %s, level-name: %s)",
                  canonical, getattr(inst.cfg, "id", "?"), playerstats.stats_dirs(inst), playerstats.level_name(inst))
@@ -2442,13 +2519,23 @@ class PublicPageBody(BaseModel):
     history_players: Optional[bool] = None
     start_button: Optional[bool] = None
     player_stats: Optional[bool] = None
+    deaths: Optional[bool] = None
+    stats_tiles: Optional[dict[str, bool]] = None  # only the keys that change
+    stats_sections: Optional[dict[str, bool]] = None
+    chat_history: Optional[int] = None
 
 
 @router.post("/servers/{sid}/public-page")
 async def public_page_set(sid: str, body: PublicPageBody, _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
     data = inst.cfg.public_page.model_dump()
-    data.update(body.model_dump(exclude_none=True))
+    patch = body.model_dump(exclude_none=True)
+    for key in ("stats_tiles", "stats_sections"):
+        if key in patch:
+            data[key] = {**data[key], **patch.pop(key)}
+    if "chat_history" in patch and patch["chat_history"] not in CHAT_HISTORY_CHOICES:
+        raise HTTPException(400, "Niepoprawna długość historii czatu")
+    data.update(patch)
     inst.cfg.public_page = PublicPageSettings.model_validate(data)
     manager.save_server(inst.cfg)
     return {**inst.cfg.public_page.model_dump(), "public_url": squaremap.public_url(inst)}

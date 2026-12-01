@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import PANEL_DIR, SERVERS_DIR, TMP_DIR, VERSION
-from . import legacy
 from .models import ServerConfig
 
 if TYPE_CHECKING:
@@ -80,7 +79,7 @@ def _read_manifest(zf: zipfile.ZipFile) -> dict:
         manifest = json.loads(zf.read("manifest.json"))
     except (KeyError, ValueError, UnicodeDecodeError) as exc:
         raise PackError("Niepoprawny plik .vardenpack: brak manifest.json") from exc
-    if manifest.get("format") not in legacy.PACK_FORMATS:
+    if manifest.get("format") != FORMAT:
         raise PackError("To nie jest paczka Varden")
     schema = manifest.get("schema")
     if not isinstance(schema, int) or schema < 1 or schema > SCHEMA:
@@ -153,7 +152,6 @@ def import_pack(path: Path, manager: "Manager", name: str | None = None,
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, open(dest, "wb") as dst:
                     shutil.copyfileobj(src, dst, 1024 * 1024)
-            legacy.migrate_meta_dir(staging)  # packages exported before the rename carry .minenode/
             # The instance is registered only after the staging directory is ready.
             final = SERVERS_DIR / new_id
             os.replace(staging, final)

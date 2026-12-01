@@ -174,7 +174,6 @@ def test_dockerfile_oci_metadata_and_notices():
         assert f'--build-arg "{arg}=!{arg}!"' in deploy_cmd
 
     assert "LEGACY_IMAGE" not in deploy_cmd
-    assert "zzabek/minenode" not in deploy_cmd
     assert deploy_cmd.count("docker push") == 1
 
     readme = (root / "README.md").read_text(encoding="utf-8")

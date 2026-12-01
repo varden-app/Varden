@@ -18,7 +18,7 @@ import re
 import time
 from typing import TYPE_CHECKING, Optional
 
-from . import content, datapacks, net, picolimbo, resourcepacks
+from . import content, datapacks, net, picolimbo, providers, resourcepacks
 from .modpacks import MODRINTH, ModpackError
 
 if TYPE_CHECKING:
@@ -158,6 +158,53 @@ async def _content_items(inst: "ServerInstance", refresh: bool) -> list[dict]:
     return out
 
 
+# Engines with their own builds / loader versions inside one Minecraft version. Vanilla has none, and a
+# custom JAR is the owner's file – neither gets an engine update here (a new Minecraft version is chosen
+# in Settings, because it can change the world).
+ENGINE_TYPES = ("paper", "purpur", "fabric", "quilt", "forge", "neoforge")
+_engine_cache: dict[tuple, tuple[float, Optional[str]]] = {}
+
+
+async def _engine_latest(engine: str, mc: str, refresh: bool) -> Optional[str]:
+    """Newest stable build/loader for this Minecraft version (Forge: the recommended one)."""
+    key = (engine, mc)
+    hit = _engine_cache.get(key)
+    if hit and not refresh and time.time() - hit[0] < CACHE_TTL:
+        return hit[1]
+    latest = await providers.default_loader(engine, mc)
+    _engine_cache[key] = (time.time(), latest)
+    return latest
+
+
+def _newer(latest: Optional[str], current: Optional[str]) -> bool:
+    if not latest:
+        return False
+    if not current:
+        return True
+    return latest != current and providers.vkey(latest) > providers.vkey(current)
+
+
+async def _engine_items(inst: "ServerInstance", refresh: bool) -> list[dict]:
+    engine = inst.cfg.type
+    if engine not in ENGINE_TYPES or not getattr(inst.cfg, "installed", True):
+        return []
+    name = providers.ENGINES[engine]["name"]
+    item = {"id": "engine", "kind": "engine", "file": None, "title": name, "icon": None, "engine": engine,
+            "prefix": "build " if engine in ("paper", "purpur") else "", "version": inst.cfg.loader_version,
+            "enabled": True, "origin": "engine", "latest": None, "update_available": False, "skip": None,
+            "restart": bool(inst.running)}
+    try:
+        item["latest"] = await _engine_latest(engine, inst.cfg.mc_version, refresh)
+    except Exception as exc:  # noqa: BLE001
+        item["error"] = f"Nie udało się sprawdzić najnowszej wersji {name}: {exc}"
+        return [item]
+    if inst.cfg.modpack:
+        item["skip"] = "Z modpacka – wersję silnika wybrał modpack, panel jej nie zmienia."
+    elif _newer(item["latest"], item["version"]):
+        item["update_available"] = True
+    return [item]
+
+
 async def _pack_latest(project_id: str, mc: str, loaders: list[str], refresh: bool) -> Optional[dict]:
     """Newest release of a pack tagged for exactly this Minecraft version (Modrinth)."""
     key = (project_id, mc, tuple(loaders))
@@ -224,8 +271,9 @@ async def _check_pack(item: dict, project_id: str, version: Optional[str], versi
 
 async def server_updates(inst: "ServerInstance", refresh: bool = False) -> dict:
     """Every updatable file of a server with its current and newest Modrinth version."""
-    groups = await asyncio.gather(_content_items(inst, refresh), _datapack_items(inst, refresh),
-                                  _resourcepack_items(inst, refresh), return_exceptions=True)
+    groups = await asyncio.gather(_engine_items(inst, refresh), _content_items(inst, refresh),
+                                  _datapack_items(inst, refresh), _resourcepack_items(inst, refresh),
+                                  return_exceptions=True)
     items, errors = [], []
     for g in groups:
         if isinstance(g, Exception):
@@ -244,8 +292,9 @@ async def apply(inst: "ServerInstance", ids: Optional[list[str]] = None, api_key
     """Install the newest version for the chosen items (all available updates when ``ids`` is None)."""
     state = await server_updates(inst)
     wanted = [i for i in state["items"] if i["update_available"] and (ids is None or i["id"] in ids)]
+    engine = next((i for i in wanted if i["kind"] == "engine"), None)
     done, failed = [], []
-    for item in wanted:
+    for item in (i for i in wanted if i["kind"] != "engine"):
         try:
             await _apply_one(inst, item, api_key)
             done.append({"id": item["id"], "title": item["title"], "from": item["version"], "to": item["latest"]})
@@ -254,7 +303,52 @@ async def apply(inst: "ServerInstance", ids: Optional[list[str]] = None, api_key
             failed.append({"id": item["id"], "title": item["title"], "error": str(exc)})
             inst.panel_log(f"Aktualizacja {item['title']} nieudana: {exc}")
     content._verify_cache.clear()
-    return {"updated": done, "failed": failed, "restart_required": bool(done and inst.running)}
+    restart_required = bool(done and inst.running and not engine)  # an engine update restarts the server anyway
+    if engine:
+        start_engine_update(inst, engine["latest"])
+        done.append({"id": "engine", "title": engine["title"], "from": engine["version"], "to": engine["latest"],
+                     "pending": True})
+    return {"updated": done, "failed": failed, "restart_required": restart_required, "engine_started": bool(engine)}
+
+
+def start_engine_update(inst: "ServerInstance", latest: str) -> None:
+    """Update the server software in the background: stop → install the new build → start again.
+
+    Only the build/loader changes – the Minecraft version, world, plugins and mods stay. When the
+    install fails, the previous build stays configured.
+    """
+    name = providers.ENGINES[inst.cfg.type]["name"]
+    was_running = bool(inst.running)
+    inst.set_state("installing" if not was_running else inst.state)
+
+    async def run() -> None:
+        old_loader, old_launch = inst.cfg.loader_version, inst.cfg.launch
+        try:
+            if was_running:
+                inst.panel_log(f"Silnik {name}: zatrzymuję serwer przed aktualizacją…")
+                await inst.stop()
+            inst.panel_log(f"Aktualizacja silnika {name}: {old_loader or '?'} → {latest}")
+            inst.cfg.loader_version = latest
+            inst.cfg.launch = None  # set again only by a successful install
+            inst.set_state("installing")
+            await inst._install(True, None)
+            if inst.cfg.launch is None:
+                inst.cfg.loader_version, inst.cfg.launch = old_loader, old_launch
+                inst.m.save_server(inst.cfg)
+                inst.panel_log(f"Silnik {name} nie został zaktualizowany – zostaje wersja {old_loader or '?'}.")
+                return
+            inst.panel_log(f"Silnik {name} zaktualizowany: {old_loader or '?'} → {latest}")
+            if was_running:
+                await inst.start()
+        except Exception as exc:  # noqa: BLE001
+            if inst.cfg.launch is None:
+                inst.cfg.loader_version, inst.cfg.launch = old_loader, old_launch
+                inst.m.save_server(inst.cfg)
+            if inst.state == "installing":
+                inst.set_state("offline")
+            inst.panel_log(f"Silnik {name} nie został zaktualizowany: {exc}")
+
+    inst.spawn(run())
 
 
 async def _apply_one(inst: "ServerInstance", item: dict, api_key: str) -> None:

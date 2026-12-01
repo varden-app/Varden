@@ -63,7 +63,7 @@ async def security_middleware(request: Request, call_next):
     # CSRF protection: state-changing API calls must carry a custom header, which browsers
     # never attach to cross-site form posts and which CORS blocks for foreign origins.
     if request.url.path.startswith("/api/") and request.method not in ("GET", "HEAD", "OPTIONS"):
-        if request.headers.get("x-requested-with") not in ("varden", "minenode"):  # old name: a tab opened before the update
+        if request.headers.get("x-requested-with") != "varden":
             return JSONResponse({"detail": "Brak nagłówka X-Requested-With"}, status_code=403)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")

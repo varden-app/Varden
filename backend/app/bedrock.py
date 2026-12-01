@@ -24,7 +24,7 @@ from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import legacy, net
+from . import net
 from . import bedrock_compat
 from .config import BEDROCK_HOST, BEDROCK_PORT, BEDROCK_SAVED_LOGINS, DATA_DIR, PROXY_PORT, TMP_DIR
 from .java import ensure_java
@@ -477,7 +477,6 @@ class BedrockProxy:
                     "Brak dołączonego VardenRouter.jar – przebuduj backend/bedrock_ext"
                 )
             EXTENSIONS_DIR.mkdir(parents=True, exist_ok=True)
-            legacy.remove_old_router(EXTENSIONS_DIR)
             ROUTER_DIR.mkdir(parents=True, exist_ok=True)
             if not ROUTER_JAR.exists() or _sha256(ROUTER_JAR) != _sha256(BUNDLED_ROUTER_JAR):
                 tmp = ROUTER_JAR.with_name(ROUTER_JAR.name + ".tmp")

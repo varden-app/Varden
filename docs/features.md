@@ -52,6 +52,7 @@ One place for everything that can be updated.
 - **Servers**: every server with an **Update all** button and an expandable list with an **Update** button next to each plugin/mod, datapack and resource pack that has a newer version.
 - New versions always come from **Modrinth** and must be tagged for the server's exact Minecraft version and loader. A Paper plugin is only offered Paper builds (never a Spigot build), and a release is never replaced by a beta or alpha.
 - A plugin installed from CurseForge is replaced by its Modrinth version when Modrinth has the same file.
+- **Server software**: each server also lists its engine – the newest stable Paper or Purpur build, Fabric or Quilt loader, recommended Forge or newest NeoForge release *for the same Minecraft version* (changing the game version stays in the server settings, because it can change the world). Updating a running server stops it with the world saved, installs the new build and starts it again; progress shows in the console, and if the install fails the previous build stays. Vanilla has no builds to update, a custom JAR is never touched, and a modpack keeps the loader version it chose.
 - **Files uploaded by hand and files from a modpack are listed but never changed.** Disabled files stay disabled, and an updated resource pack that players were being sent stays active (with the same "required" setting and prompt).
 
 ![Updates tab – one Update button per item, Update all per server](screenshots/updates.webp)
@@ -62,6 +63,9 @@ One place for everything that can be updated.
 - **Monitoring**: process CPU and RAM (15-minute charts), online players, host resources and the container memory limit.
 - **Lifecycle control**: start, graceful stop, restart and kill. Also autostart, crash auto-restart with backoff, start on join, a daily restart, and **auto-stop when nobody is online**.
 - **Point-and-click configuration**: a `server.properties` editor, RAM and JVM flags (Aikar / ZGC) with a live startup command preview.
+- **Resource limits** (*Settings → Java & startup*, also in the creation wizard). Both are off by default for new servers.
+  - *CPU limit* in percent of one core (150% = 1.5 cores), enforced by cgroup v2, systemd or cpulimit where available, plus a JVM processor-count flag.
+  - *Disk space limit* for the server folder (world, plugins, mods, logs; backups do not count). A server over its limit does not start. A running server that grows over it is warned and stopped after a minute with its world saved. Uploads, unpacking and installs from the panel are refused when they do not fit. The panel enforces it itself, because Docker has no per-folder quota without extra privileges.
 - **WYSIWYG MOTD editor**: bold, italic, underline, strikethrough, `§k`, the 16 Minecraft colours, special characters and undo/redo. It includes a server-list preview (with animated `§k`) and a raw `§` code mode.
 - **Custom offline/starting appearance**: set the MOTD, version label and kick messages for stopped, starting and waking servers, with `{name}`, `{motd}`, `{address}`, `{mc_version}` and `{join_hint}` placeholders.
 - **Players**: a whitelist that lists players who tried to join without being on it (add them in one click), OP with a permission level, kick, ban and pardon.
@@ -140,6 +144,14 @@ Blocks are shown as shaded isometric 3D icons rendered from the actual JSON bloc
 ![Public server page](screenshots/public-page.webp)
 
 ![Player statistics with 3D block icons](screenshots/player-stats.webp)
+
+**What the page shows** is set per server in *Server → Public page*:
+
+- every section (online players, how to join, chat, recent players, tiles) and the **death counter** next to players can be turned off – hidden data is not sent to the browser at all;
+- **chat history**: the last 50, 100, 250, 500 or 1000 messages, or the whole history still in the server logs (including rotated `.log.gz` files). The page shows the newest messages and loads older ones 50 at a time when a visitor scrolls the chat up;
+- **player statistics**: each of the 8 numbers on top (play time, deaths, mob kills, player kills, distance, blocks mined, time since death, jumps) and each list (most mined, most crafted, mobs killed, deaths by, items used, tools broken, items picked up, items dropped) can be turned on or off. Lists with more than 8 entries get a search box that finds any block or item by its English name (e.g. `diamond_ore` or `diamond ore`).
+
+**Player heads with SkinsRestorer**: when a player set their own skin with SkinsRestorer (`/skin set`, `/skin url` or a custom skin), the panel and the public page show that skin's face, read from SkinsRestorer's file storage and the official Mojang texture server. Other players keep the head of the Java account with the same name (from mc-heads.net) – which is also what SkinsRestorer gives them by default.
 
 ## Live web maps
 

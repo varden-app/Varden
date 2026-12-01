@@ -92,7 +92,7 @@
                   <div class="pname ellipsis" @click="openStats(p.uuid || '', p.name)" :class="{ clickable: pub.player_stats }" :title="pub.player_stats ? $t('Kliknij, aby zobaczyć statystyki') : ''">{{ p.name }}</div>
                   <div class="tiny muted">{{ $t('Na serwerze od {t}', { t: formatDuration(Math.max(0, now - (p.joined_at || now))) }) }}</div>
                 </div>
-                <span class="pms deaths num" :title="$t('Liczba śmierci z logów serwera')"><Skull />{{ p.deaths }}</span>
+                <span v-if="p.deaths != null" class="pms deaths num" :title="$t('Liczba śmierci z logów serwera')"><Skull />{{ p.deaths }}</span>
                 <span v-if="p.ping != null" class="pms num" :class="pingClass(p.ping)" :title="$t('Opóźnienie połączenia')">{{ p.ping }} ms</span>
                 <span v-else class="dot green" />
               </li>
@@ -131,7 +131,7 @@
           <div class="card-head">
             <h3>{{ $t('Czat graczy') }}</h3>
             <span class="spacer" />
-            <span class="tiny muted chat-limit">{{ $t('ostatnie 50 wiadomości') }}</span>
+            <span class="tiny muted chat-limit">{{ historyLimit ? $t('ostatnie {n} wiadomości', { n: historyLimit }) : $t('cała historia czatu') }}</span>
             <span class="badge" :class="{ green: chat.length }">{{ chat.length }}</span>
           </div>
           <div v-if="!chat.length" class="chat-empty">
@@ -142,7 +142,9 @@
             </div>
           </div>
           <div v-else ref="chatEl" class="chat-list" @scroll="onChatScroll">
-            <div v-for="m in chat" :key="m.seq" class="chat-msg">
+            <div v-if="olderLoading" class="chat-more tiny muted"><Loader2 class="spin" /> {{ $t('Wczytywanie starszych wiadomości…') }}</div>
+            <div v-else-if="canLoadOlder && !olderMore && older.length" class="chat-more tiny muted">{{ $t('To początek historii czatu.') }}</div>
+            <div v-for="m in chat" :key="m.k" class="chat-msg">
               <img class="chat-head" :src="headUrl(m.name)" alt="" referrerpolicy="no-referrer" loading="lazy" />
               <div class="chat-body">
                 <div class="chat-meta">
@@ -167,7 +169,7 @@
                 <div class="pname ellipsis" @click="openStats(p.uuid || '', p.name)" :class="{ clickable: pub.player_stats }" :title="pub.player_stats ? $t('Kliknij, aby zobaczyć statystyki') : ''">{{ p.name }}</div>
                 <div class="tiny muted" :title="formatDate(p.last_seen)">{{ timeAgo(p.last_seen) }}</div>
               </div>
-              <span class="pms deaths num" :title="$t('Liczba śmierci z logów serwera')"><Skull />{{ p.deaths }}</span>
+              <span v-if="p.deaths != null" class="pms deaths num" :title="$t('Liczba śmierci z logów serwera')"><Skull />{{ p.deaths }}</span>
             </div>
             <div v-if="!recentShown.length" class="tiny muted" style="padding: 4px 2px">{{ $t('Brak graczy pasujących do wyszukiwania.') }}</div>
           </div>
@@ -239,7 +241,7 @@ const isUp = computed(() => ['online', 'starting', 'stopping'].includes(s.value?
 const pub = computed(() => data.value?.public_page || {
   enabled: true, online_players: true, join_guide: true, chat: true,
   recent_players: true, online_count: true, history_players: true, start_button: true,
-  player_stats: true,
+  player_stats: true, deaths: true, chat_history: 50,
 })
 const starting = ref(false)
 const canStart = computed(() => ['offline', 'crashed'].includes(s.value?.state))
@@ -261,8 +263,22 @@ const LOD_MODS = {
   voxy: { name: 'Voxy', links: [{ name: 'Voxy', url: 'https://modrinth.com/mod/voxy' }, { name: 'LOD Server Support', url: 'https://modrinth.com/mod/lod-server-support' }] },
 }
 const lodMods = computed(() => (data.value?.lod?.mods || []).filter((id) => LOD_MODS[id]).map((id) => ({ id, ...LOD_MODS[id] })))
-const chat = computed(() => (data.value?.chat || []).slice(-50))
-const chatLast = computed(() => chat.value.length ? chat.value[chat.value.length - 1].seq : 0)
+// The newest messages come with the page data (live); older ones are fetched 50 at a time while the
+// visitor scrolls up – as far back as the owner allows (chat_history, 0 = everything in the logs).
+const historyLimit = computed(() => pub.value.chat_history ?? 50)
+const canLoadOlder = computed(() => historyLimit.value === 0 || historyLimit.value > 50)
+const older = ref([])
+const olderMore = ref(true)
+const olderLoading = ref(false)
+let olderKey = 0
+const msgId = (m) => `${m.t}|${m.name}|${m.text}`
+const live = computed(() => (data.value?.chat || []).map((m) => ({ ...m, k: `s${m.seq}` })))
+const chat = computed(() => {
+  const seen = new Set(live.value.map(msgId))
+  const list = older.value.filter((m) => !seen.has(msgId(m))).concat(live.value)
+  return historyLimit.value ? list.slice(-historyLimit.value) : list
+})
+const chatLast = computed(() => live.value.length ? live.value[live.value.length - 1].seq : 0)
 
 const chatEl = ref(null)
 let chatStick = true
@@ -270,7 +286,7 @@ let chatStick = true
 const statsOpen = ref(false)
 const statsPlayer = ref({ uuid: '', name: '' })
 
-const headUrl = (name) => `https://mc-heads.net/avatar/${encodeURIComponent(name)}/40`
+const headUrl = (name) => `/api/public/servers/${encodeURIComponent(key.value)}/head/${encodeURIComponent(name)}?size=40`
 const chatFullTime = (t) => new Date((t || 0) * 1000).toLocaleString()
 
 function chatTime(t) {
@@ -289,7 +305,27 @@ function nameColor(name) {
 
 function onChatScroll() {
   const el = chatEl.value
-  if (el) chatStick = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  if (!el) return
+  chatStick = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  if (el.scrollTop < 80) loadOlder()
+}
+
+async function loadOlder() {
+  if (!canLoadOlder.value || !olderMore.value || olderLoading.value || !chat.value.length) return
+  if (!older.value.length && live.value.length < 50) { olderMore.value = false; return }  // everything is already here
+  if (historyLimit.value && chat.value.length >= historyLimit.value) { olderMore.value = false; return }
+  const first = chat.value[0]
+  const skip = chat.value.filter((m) => m.t === first.t).length
+  olderLoading.value = true
+  try {
+    const r = await api.get(`/public/servers/${encodeURIComponent(key.value)}/chat?before=${first.t}&skip=${skip}&limit=50`)
+    const el = chatEl.value
+    const before = el ? el.scrollHeight - el.scrollTop : 0
+    older.value = r.messages.map((m) => ({ ...m, k: `h${olderKey++}` })).concat(older.value)
+    olderMore.value = r.more
+    await nextTick()
+    if (el) el.scrollTop = el.scrollHeight - before  // keep the messages the visitor was reading in place
+  } catch { olderMore.value = false } finally { olderLoading.value = false }
 }
 
 watch(chatLast, async (value, previous) => {
@@ -412,6 +448,8 @@ onUnmounted(() => {
 .empty.small { padding: 36px 20px; font-size: 13px; }
 
 .chat-limit { white-space: nowrap; }
+.chat-more { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 0 10px; }
+.chat-more svg { width: 13px; height: 13px; }
 .chat-list { max-height: 380px; overflow-y: auto; padding: 8px 10px 12px; overscroll-behavior: contain; }
 .chat-msg { display: flex; gap: 11px; padding: 7px 10px; border-radius: var(--radius-sm); animation: chat-in 0.22s ease-out; }
 .chat-msg:hover { background: var(--surface-2); }

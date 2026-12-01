@@ -113,7 +113,7 @@ const levels = [
   { v: 1, l: 'omijanie ochrony spawnu' }, { v: 2, l: 'komendy gracza / bloki' },
   { v: 3, l: 'moderacja (kick, ban)' }, { v: 4, l: 'pełny administrator' },
 ]
-const head = (n) => `https://mc-heads.net/avatar/${n}/32`
+const head = (n) => `/api/servers/${id}/head/${encodeURIComponent(n)}?size=32`
 const isOp = (n) => d.value.ops.some((o) => o.name.toLowerCase() === n.toLowerCase())
 
 async function load() {

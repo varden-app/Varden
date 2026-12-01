@@ -17,11 +17,6 @@ from .models import User
 from .store import JsonStore
 
 COOKIE = "varden_session"
-OLD_COOKIE = "minenode_session"  # before the rename to Varden – still accepted, so nobody is logged out
-
-
-def session_token(cookies) -> str | None:
-    return cookies.get(COOKIE) or cookies.get(OLD_COOKIE)
 
 
 SESSION_TTL = 14 * 24 * 3600
@@ -217,7 +212,7 @@ def revoke_token(token: str | None) -> None:
 
 
 def require_user(request: Request) -> str:
-    user = verify_token(session_token(request.cookies))
+    user = verify_token(request.cookies.get(COOKIE))
     if not user:
         raise HTTPException(401, "Wymagane logowanie")
     return user
@@ -228,4 +223,4 @@ def ws_user(ws: WebSocket) -> str | None:
     host = ws.headers.get("host")
     if origin and host and origin.split("://", 1)[-1] != host:
         return None
-    return verify_token(session_token(ws.cookies))
+    return verify_token(ws.cookies.get(COOKIE))

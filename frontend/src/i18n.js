@@ -4,7 +4,7 @@ import { reactive } from 'vue'
 import en from './locales/en'
 
 const LOCALES = ['pl', 'en']
-const stored = (() => { try { return (localStorage.getItem('varden-lang') ?? localStorage.getItem('minenode-lang')) } catch { return null } })()
+const stored = (() => { try { return localStorage.getItem('varden-lang') } catch { return null } })()
 
 // English until the panel says otherwise: the first-run wizard starts in English and its language
 // choice becomes the default for browsers that never picked a language themselves.

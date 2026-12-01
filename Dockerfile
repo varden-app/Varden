@@ -149,7 +149,7 @@ VOLUME ["/data"]
 EXPOSE 8080 25565 24454/udp 19132/tcp 19132/udp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD python -c "import urllib.request,os;urllib.request.urlopen(f'http://127.0.0.1:{((os.environ.get(\"VARDEN_PORT\") if os.environ.get(\"VARDEN_PORT\",\"8080\")!=\"8080\" else None) or os.environ.get(\"MINENODE_PORT\") or \"8080\")}/api/health',timeout=4)" || exit 1
+  CMD python -c "import urllib.request,os;urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"VARDEN_PORT\",\"8080\")}/api/health',timeout=4)" || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
 # X-Forwarded-For is only trusted from VARDEN_TRUSTED_PROXIES (your reverse proxy). Trusting it from

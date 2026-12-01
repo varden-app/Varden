@@ -21,8 +21,8 @@ from typing import Any, Awaitable, Callable, Optional
 import psutil
 
 from . import cpulimit
+from . import disklimit
 from . import java as javamod
-from . import legacy
 from . import players as playersmod
 from . import playerstats
 from . import providers
@@ -235,7 +235,6 @@ class ServerInstance:
     def __init__(self, manager: "Manager", cfg: ServerConfig):
         self.m = manager
         self.cfg = cfg
-        legacy.migrate_meta_dir(SERVERS_DIR / cfg.id)  # .minenode -> .varden (rename from MineNode)
         self.state = "offline" if cfg.installed else "not_installed"
         self.proc: asyncio.subprocess.Process | None = None
         self.console: deque[dict] = deque(maxlen=4000)
@@ -258,6 +257,7 @@ class ServerInstance:
         self._props_cache: tuple[float, dict] | None = None
         self._last_daily_restart: str | None = None
         self.empty_since: float | None = None  # for idle auto-shutdown
+        self._disk_over_since: float | None = None  # running over the disk limit since (grace period)
         self._start_seq = 0
         self._autofix_count = 0
         self.players_store = JsonStore(PANEL_DIR / "players" / f"{cfg.id}.json", lambda: {"attempts": {}, "known": {}})
@@ -555,6 +555,46 @@ class ServerInstance:
             return
         self._apply_chat_entries(entries)
 
+    def chat_archive(self) -> list[tuple[float, str, str]]:
+        """Every chat message still in the server logs, oldest first (for the public page's history).
+
+        Rotated logs never change, so each is parsed once; latest.log is read again when it grew."""
+        cache = getattr(self, "_chat_full_cache", None)
+        if cache is None:
+            cache = self._chat_full_cache = {}
+        files = list(reversed(self._chat_log_files()))  # oldest first, latest.log last
+        alive = {str(p) for p, _ in files}
+        for stale in [k for k in cache if k not in alive]:
+            cache.pop(stale, None)
+        known = self._known_player_names()
+        out: list[tuple[float, str, str]] = []
+        for path, st in files:
+            sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            hit = cache.get(str(path))
+            if not hit or hit[0] != sig:
+                hit = (sig, self._chat_log_all(path, st.st_mtime, known))
+                cache[str(path)] = hit
+            out.extend(hit[1])
+        return out
+
+    @classmethod
+    def _chat_log_all(cls, path: Path, mtime: float, known_names: set[str] | None = None) -> list[tuple[float, str, str]]:
+        entries: list[tuple[float, str, str]] = []
+        names = set(known_names) if known_names else set()
+        opener = gzip.open if path.name.lower().endswith(".gz") else open
+        try:
+            with opener(path, "rb") as fh:
+                for raw in fh:
+                    text = raw.decode("utf-8", "replace")
+                    entry = cls._chat_entry(path, text, mtime, names)
+                    if entry:
+                        entries.append(entry)
+                    else:
+                        _extract_log_known(text, names)
+        except (OSError, EOFError, zlib.error):
+            return []
+        return entries
+
     # ------------------------------------------------------------ helpers
     @property
     def map_render(self):
@@ -724,6 +764,7 @@ class ServerInstance:
             "mem": last["mem"] if last else 0,
             "max_ram_mb": self.cfg.java.max_ram_mb,
             "cpu_limit_percent": self.cfg.java.cpu_limit_percent,
+            "disk_limit_mb": self.cfg.java.disk_limit_mb,
             "started_at": self.started_at if self.running else None,
             "job": self.job,
             "required_java": self.cfg.required_java,
@@ -945,6 +986,11 @@ class ServerInstance:
             eula = self.dir / "eula.txt"
             if not eula.exists() or "eula=true" not in eula.read_text(errors="ignore").replace(" ", "").lower():
                 raise ServerError("Nie zaakceptowano EULA Minecrafta (eula.txt)")
+            disk_limit = disklimit.limit_bytes(self)
+            if disk_limit:
+                used = await asyncio.to_thread(disklimit.usage, self.dir, 0)
+                if used > disk_limit:
+                    raise ServerError(disklimit.over_limit_message(used, disk_limit))
             if self.cfg.bedrock_enabled:
                 from . import bedrock_compat
                 try:
@@ -1572,6 +1618,7 @@ class Manager:
         self._tasks.append(asyncio.create_task(self._sampler()))
         self._tasks.append(asyncio.create_task(self._map_ticker()))
         self._tasks.append(asyncio.create_task(self._scheduler()))
+        self._tasks.append(asyncio.create_task(self._disk_watch()))
 
     async def _safe_start(self, inst: ServerInstance) -> None:
         try:
@@ -1637,6 +1684,41 @@ class Manager:
                         inst.spawn(self._daily_restart(inst))
                 except Exception:
                     log.exception("scheduler failed for %s", inst.cfg.id)
+
+    async def _disk_watch(self) -> None:
+        while True:
+            await asyncio.sleep(disklimit.CHECK_EVERY)
+            for inst in list(self.instances.values()):
+                try:
+                    await self.check_disk_limit(inst)
+                except Exception:
+                    log.exception("disk limit check failed for %s", inst.cfg.id)
+
+    async def check_disk_limit(self, inst: ServerInstance, now: float | None = None) -> None:
+        """Warn a running server that grew over its disk limit, then stop it after the grace period."""
+        now = now or time.time()
+        limit = disklimit.limit_bytes(inst)
+        if not limit or inst.state != "online":
+            inst._disk_over_since = None
+            return
+        used = await asyncio.to_thread(disklimit.usage, inst.dir, 0)
+        if used <= limit:
+            if inst._disk_over_since is not None:
+                inst.panel_log("Miejsce na dysku wróciło poniżej limitu – serwer działa dalej.")
+            inst._disk_over_since = None
+            return
+        if inst._disk_over_since is None:
+            inst._disk_over_since = now
+            inst.panel_log(f"{disklimit.over_limit_message(used, limit)} "
+                           f"Serwer zostanie zatrzymany za {disklimit.GRACE} s, jeśli miejsce się nie zwolni.")
+            with contextlib.suppress(Exception):
+                await inst.send_command(f"say Serwer przekroczył limit miejsca na dysku i zostanie zatrzymany za "
+                                        f"{disklimit.GRACE} s.", echo=False)
+        elif now - inst._disk_over_since >= disklimit.GRACE:
+            inst._disk_over_since = None
+            inst.panel_log(f"Limit miejsca na dysku nadal przekroczony ({disklimit.fmt(used)} z "
+                           f"{disklimit.fmt(limit)}) – zatrzymuję serwer, świat zostanie zapisany.")
+            inst.spawn(inst.stop())
 
     async def _daily_restart(self, inst: ServerInstance) -> None:
         with contextlib.suppress(Exception):

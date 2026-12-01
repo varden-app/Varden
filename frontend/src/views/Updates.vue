@@ -3,7 +3,7 @@
     <div class="page-head">
       <div class="grow">
         <h1>{{ $t('Aktualizacje') }}</h1>
-        <div class="sub">{{ $t('Składniki panelu oraz pluginy, mody, datapacki i paczki zasobów wszystkich serwerów w jednym miejscu.') }}</div>
+        <div class="sub">{{ $t('Składniki panelu oraz silnik, pluginy, mody, datapacki i paczki zasobów wszystkich serwerów w jednym miejscu.') }}</div>
       </div>
       <button class="btn" :disabled="checking" @click="refreshAll"><RotateCcw :class="{ spin: checking }" /> {{ $t('Sprawdź ponownie') }}</button>
     </div>
@@ -50,7 +50,7 @@
         <div class="card-head"><Server class="hi" /><h3>{{ $t('Serwery') }}</h3>
           <span v-if="totalAvailable" class="badge amber">{{ $t('{n} do aktualizacji', { n: totalAvailable }) }}</span></div>
         <div class="card-body col" style="gap: 6px">
-          <div class="small muted">{{ $t('Nowe wersje pochodzą zawsze z Modrinth i muszą być oznaczone dla wersji Minecrafta serwera. Pliki wgrane ręcznie oraz pliki z modpacków są pokazane, ale panel nigdy ich nie zmienia.') }}</div>
+          <div class="small muted">{{ $t('Nowe wersje dodatków pochodzą zawsze z Modrinth i muszą być oznaczone dla wersji Minecrafta serwera. Pliki wgrane ręcznie oraz pliki z modpacków są pokazane, ale panel nigdy ich nie zmienia. Silnik serwera aktualizuje się z oficjalnych źródeł (PaperMC, Purpur, Fabric, Quilt, Forge, NeoForge) w obrębie tej samej wersji Minecrafta – wersję gry zmienisz w ustawieniach serwera.') }}</div>
           <div v-if="!servers" class="empty"><Loader2 class="spin" /></div>
           <div v-else-if="!servers.length" class="empty small muted">{{ $t('Brak serwerów.') }}</div>
           <div v-for="s in servers" :key="s.id" class="srv" :class="{ open: open[s.id] }">
@@ -60,11 +60,12 @@
                 <b class="ellipsis">{{ s.name }}</b>
                 <span class="tiny muted">{{ engineName(s.type) }} <span class="mono">{{ s.mc_version }}</span></span>
               </div>
-              <span v-if="state[s.id]?.loading" class="tiny muted row" style="gap: 6px"><Loader2 class="spin bi" /> {{ $t('sprawdzanie…') }}</span>
+              <span v-if="state[s.id]?.engine" class="tiny muted row" style="gap: 6px"><Loader2 class="spin bi" /> {{ $t('aktualizacja silnika…') }}</span>
+              <span v-else-if="state[s.id]?.loading" class="tiny muted row" style="gap: 6px"><Loader2 class="spin bi" /> {{ $t('sprawdzanie…') }}</span>
               <span v-else-if="state[s.id]?.error" class="badge red" :title="state[s.id].error">{{ $t('błąd sprawdzania') }}</span>
               <span v-else-if="state[s.id]?.data?.available" class="badge amber">{{ $t('aktualizacje: {n}', { n: state[s.id].data.available }) }}</span>
               <span v-else-if="state[s.id]?.data" class="badge green"><Check class="bi" /> {{ $t('aktualne') }}</span>
-              <button class="btn sm" :class="{ primary: state[s.id]?.data?.available }" :disabled="!state[s.id]?.data?.available || state[s.id]?.applying"
+              <button class="btn sm" :class="{ primary: state[s.id]?.data?.available }" :disabled="!state[s.id]?.data?.available || state[s.id]?.applying || state[s.id]?.engine"
                       @click.stop="apply(s, null)">
                 <Loader2 v-if="state[s.id]?.applying === 'all'" class="spin" /><Download v-else /> {{ $t('Aktualizuj wszystkie') }}</button>
             </div>
@@ -78,7 +79,8 @@
                     <span class="small"><b>{{ $t(KIND[g.kind]) }}</b> <span class="muted">· {{ g.items.length }}</span></span>
                   </div>
                   <div v-for="it in g.items" :key="it.id" class="item" :class="{ skip: it.skip, off: !it.enabled }">
-                    <img v-if="it.icon" :src="it.icon" class="pic" alt="" referrerpolicy="no-referrer" loading="lazy" @error="(e) => (e.target.style.visibility = 'hidden')" />
+                    <div v-if="it.kind === 'engine'" class="pic ph engine"><EngineIcon :engine="it.engine" /></div>
+                    <img v-else-if="it.icon" :src="it.icon" class="pic" alt="" referrerpolicy="no-referrer" loading="lazy" @error="(e) => (e.target.style.visibility = 'hidden')" />
                     <div v-else class="pic ph"><Package /></div>
                     <div class="grow col" style="gap: 2px; min-width: 0">
                       <div class="row wrap" style="gap: 6px">
@@ -87,15 +89,16 @@
                         <span v-if="it.kind === 'resourcepack' && it.enabled" class="badge green">{{ $t('aktywna') }}</span>
                       </div>
                       <div class="tiny muted ellipsis">
-                        <span class="mono">{{ it.version || '?' }}</span>
-                        <template v-if="it.update_available"> <ArrowRight class="bi" /> <span class="mono new">{{ it.latest }}</span></template>
+                        <span class="mono">{{ it.prefix || '' }}{{ it.version || '?' }}</span>
+                        <template v-if="it.update_available"> <ArrowRight class="bi" /> <span class="mono new">{{ it.prefix || '' }}{{ it.latest }}</span></template>
                         <template v-else-if="it.skip"> · {{ $t(it.skip) }}</template>
                         <template v-else-if="it.error"> · {{ $t(it.error) }}</template>
                         <template v-else-if="it.note"> · {{ $t(it.note) }}</template>
                         <template v-else> · {{ $t('aktualny') }}</template>
+                        <template v-if="it.kind === 'engine' && it.update_available && it.restart"> · {{ $t('serwer zostanie zrestartowany') }}</template>
                       </div>
                     </div>
-                    <button v-if="it.update_available" class="btn sm" :disabled="!!state[s.id].applying" @click="apply(s, [it.id], it)">
+                    <button v-if="it.update_available" class="btn sm" :disabled="!!state[s.id].applying || !!state[s.id].engine" @click="apply(s, [it.id], it)">
                       <Loader2 v-if="state[s.id].applying === it.id" class="spin" /><Download v-else /> {{ $t('Aktualizuj') }}</button>
                   </div>
                 </div>
@@ -120,9 +123,10 @@ import { api } from '../api'
 import { t } from '../i18n'
 import { confirmDialog, toast, toastError } from '../store'
 import { ENGINE_META } from '../utils'
+import EngineIcon from '../components/EngineIcon.vue'
 
-const KIND = { plugin: 'Pluginy', mod: 'Mody', datapack: 'Datapacki', resourcepack: 'Paczki zasobów' }
-const ORDER = ['plugin', 'mod', 'datapack', 'resourcepack']
+const KIND = { engine: 'Silnik serwera', plugin: 'Pluginy', mod: 'Mody', datapack: 'Datapacki', resourcepack: 'Paczki zasobów' }
+const ORDER = ['engine', 'plugin', 'mod', 'datapack', 'resourcepack']
 
 const components = ref(null)
 const servers = ref(null)
@@ -186,10 +190,18 @@ async function apply(s, ids, item = null) {
   const st = state[s.id]
   const n = ids ? ids.length : st?.data?.available
   if (!n || st.applying) return
+  const engine = st.data?.items.find((i) => i.kind === 'engine' && i.update_available && (!ids || ids.includes(i.id)))
+  const restarts = engine && engine.restart
   if (!item && !(await confirmDialog({
     title: t('Zaktualizować pliki ({n}) na serwerze {s}?', { n, s: s.name }),
-    message: t('Panel pobierze nowe wersje z Modrinth i podmieni stare pliki. Wyłączone pliki pozostaną wyłączone. Warto mieć świeżą kopię zapasową.'),
+    message: t('Panel pobierze nowe wersje z Modrinth i podmieni stare pliki. Wyłączone pliki pozostaną wyłączone. Warto mieć świeżą kopię zapasową.')
+      + (engine ? ' ' + t('Silnik {e} zostanie zaktualizowany na końcu{r}.', { e: engine.title, r: restarts ? t(' – serwer zostanie zatrzymany i uruchomiony ponownie') : '' }) : ''),
     confirmText: t('Aktualizuj wszystkie'),
+  }))) return
+  if (item?.kind === 'engine' && restarts && !(await confirmDialog({
+    title: t('Zaktualizować {e} na serwerze {s}?', { e: item.title, s: s.name }),
+    message: t('Serwer działa – panel go zatrzyma (z zapisem świata), zainstaluje {v} i uruchomi ponownie. Gracze zostaną na chwilę rozłączeni.', { v: (item.prefix || '') + item.latest }),
+    confirmText: t('Aktualizuj i zrestartuj'),
   }))) return
   st.applying = item ? item.id : 'all'
   try {
@@ -197,8 +209,28 @@ async function apply(s, ids, item = null) {
     st.data = r.server
     if (r.restart_required) st.restart = true
     if (r.failed.length) toast(t('Zaktualizowano {ok}, nieudane: {bad} – szczegóły w konsoli serwera', { ok: r.updated.length, bad: r.failed.length }), 'error', 6000)
+    else if (r.engine_started) toast(t('Aktualizacja silnika rozpoczęta – postęp widać w konsoli serwera'), 'success', 5000)
     else toast(t('Zaktualizowano pliki: {n}', { n: r.updated.length }), 'success')
+    if (r.engine_started) watchEngine(s)
   } catch (e) { toastError(e) } finally { st.applying = null }
+}
+
+// The engine update runs in the background (stop → install → start): follow it, then check again.
+async function watchEngine(s) {
+  const st = state[s.id]
+  st.engine = true
+  const until = Date.now() + 15 * 60 * 1000
+  try {
+    await new Promise((r) => setTimeout(r, 3000))
+    while (Date.now() < until) {
+      const srv = await api.get(`/servers/${s.id}`).catch(() => null)
+      if (srv && !['installing', 'stopping', 'starting'].includes(srv.state)) break
+      await new Promise((r) => setTimeout(r, 3000))
+    }
+  } finally {
+    st.engine = false
+    await checkServer(s.id, true)
+  }
 }
 
 async function restart(s) {
@@ -262,6 +294,8 @@ async function setChannel(channel) {
 .pic { width: 30px; height: 30px; border-radius: 7px; object-fit: cover; background: var(--surface-3); flex: none; image-rendering: pixelated; }
 .pic.ph { display: grid; place-items: center; color: var(--muted); }
 .pic.ph svg { width: 15px; height: 15px; }
+.pic.ph.engine { color: var(--accent); background: var(--accent-soft); }
+.pic.ph.engine svg { width: 18px; height: 18px; }
 .restart { margin: 0 14px 14px; }
 @media (max-width: 640px) {
   .comp { flex-wrap: wrap; padding: 14px 16px; }

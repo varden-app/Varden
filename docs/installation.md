@@ -9,7 +9,6 @@
 - [Ports](#ports)
 - [DNS and subdomains](#dns-and-subdomains)
 - [Updating Varden](#updating-varden)
-- [Upgrading from MineNode](#upgrading-from-minenode)
 - [Deploying with Dockge / Portainer](#deploying-with-dockge--portainer)
 - [HTTPS for the panel](#https-for-the-panel)
 - [Backup destinations](#backup-destinations)
@@ -117,23 +116,6 @@ docker compose pull && docker compose up -d
 ```
 
 Servers save their worlds and stop gracefully when the old container stops. Your data in `/data` is kept. Plugins, mods, datapacks, resource packs and Geyser are updated from inside the panel, in the **Updates** tab.
-
-## Upgrading from MineNode
-
-Varden is the new name of MineNode. Your servers, worlds, backups, users and settings stay where they are.
-
-1. In your existing `docker-compose.yml`, change only the image to `zzabek/varden:latest`. **Keep your `volumes:` section exactly as it is** – the volume name (e.g. `minenode-data`) is where your data lives; a new name would start an empty panel.
-2. Run `docker compose pull && docker compose up -d`.
-
-On the first start Varden moves everything to the new names by itself:
-
-- `MINENODE_*` environment variables keep working and are read as `VARDEN_*` (the log reminds you to rename them).
-- each server's `.minenode/` metadata folder becomes `.varden/`;
-- the old Geyser extension (`MineNodeRouter`) is replaced by `VardenRouter`;
-- `.minenodepack` files can still be imported;
-- you stay logged in (the old session cookie is accepted).
-
-New releases are published exclusively under `zzabek/varden:latest`; the old `zzabek/minenode` image is no longer updated.
 
 ## Deploying with Dockge / Portainer
 

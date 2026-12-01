@@ -14,7 +14,7 @@
         <div v-if="data.last_seen" class="tiny muted">{{ $t('ostatnio {t}', { t: timeAgo(data.last_seen) }) }}</div>
       </div>
 
-      <div class="summary">
+      <div v-if="metrics.length" class="summary">
         <div v-for="m in metrics" :key="m.key" class="stat">
           <div class="lbl"><component :is="m.icon" /> {{ $t(m.label) }}</div>
           <div class="val num">{{ m.value }}</div>
@@ -23,7 +23,16 @@
 
       <div v-if="lists.length" class="lists">
         <section v-for="c in lists" :key="c.key" class="listcard">
-          <h4>{{ $t(c.label) }}</h4>
+          <div class="list-head">
+            <h4>{{ $t(c.label) }}</h4>
+            <span v-if="c.total > SHOWN" class="tiny muted num">{{ c.total }}</span>
+          </div>
+          <div v-if="c.total > SHOWN" class="search">
+            <Search />
+            <input v-model="queries[c.key]" class="input" type="search" :placeholder="$t('Szukaj, np. diamond_ore')" :aria-label="$t('Szukaj w: {l}', { l: $t(c.label) })" />
+          </div>
+          <div v-if="queries[c.key] && !c.items.length" class="tiny muted none">{{ $t('Brak wyników dla „{q}”.', { q: queries[c.key] }) }}</div>
+          <div class="items" :class="{ scroll: c.items.length > SHOWN }">
           <div v-for="item in c.items" :key="item.id" class="item">
             <span class="iname">
               <img v-if="!failedIcons.has(item.id)" :src="iconUrl(item.id)" @error="failIcon(item.id)" loading="lazy" alt="" />
@@ -31,6 +40,8 @@
             </span>
             <span class="count num">{{ number(item.count) }}</span>
           </div>
+          </div>
+          <div v-if="!queries[c.key] && c.total > SHOWN" class="tiny muted more">{{ $t('i {n} więcej – użyj wyszukiwarki', { n: c.total - SHOWN }) }}</div>
         </section>
       </div>
       <div v-else class="callout info small" style="margin-top: 16px">
@@ -41,7 +52,7 @@
 </template>
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
-import { Footprints, Info, Loader2, Pickaxe, Skull, Swords, Timer, TriangleAlert } from 'lucide-vue-next'
+import { Footprints, Info, Loader2, Pickaxe, Search, Skull, Swords, Timer, TriangleAlert } from 'lucide-vue-next'
 import Modal from './Modal.vue'
 import { api } from '../api'
 import { t, tm } from '../i18n'
@@ -59,9 +70,11 @@ const data = ref(null)
 const loading = ref(false)
 const error = ref('')
 const failedIcons = reactive(new Set())
+const queries = reactive({})
+const SHOWN = 8  // items of a list shown without searching
 let request = 0
 
-const headUrl = computed(() => `https://mc-heads.net/avatar/${encodeURIComponent(data.value?.name || props.playerName)}/64`)
+const headUrl = computed(() => `/api/public/servers/${encodeURIComponent(props.serverKey)}/head/${encodeURIComponent(data.value?.name || props.playerName)}?size=64`)
 const number = (value) => Number(value || 0).toLocaleString()
 const iconUrl = (id) => `/api/public/servers/${encodeURIComponent(props.serverKey)}/texture?id=${encodeURIComponent(id)}`
 const failIcon = (id) => failedIcons.add(id)
@@ -77,16 +90,18 @@ const itemLabel = (id) => {
 const metrics = computed(() => {
   const d = data.value
   if (!d) return []
-  return [
-    { key: 'play', icon: Timer, label: 'Czas gry', value: formatDuration(d.play_time_seconds) },
-    { key: 'deaths', icon: Skull, label: 'Śmierci', value: number(d.deaths) },
-    { key: 'mobs', icon: Swords, label: 'Zabójstwa mobów', value: number(d.mob_kills) },
-    { key: 'players', icon: Swords, label: 'Zabójstwa graczy', value: number(d.player_kills) },
-    { key: 'distance', icon: Footprints, label: 'Przebyty dystans', value: `${number(d.distance_km)} km` },
-    { key: 'mined', icon: Pickaxe, label: 'Wydobyte bloki', value: number(d.blocks_mined) },
-    { key: 'death', icon: Timer, label: 'Czas od śmierci', value: formatDuration(d.time_since_death_seconds) },
-    { key: 'jumps', icon: Footprints, label: 'Skoki', value: number(d.jumps) },
+  const all = [
+    { key: 'play_time', icon: Timer, label: 'Czas gry', value: () => formatDuration(d.play_time_seconds) },
+    { key: 'deaths', icon: Skull, label: 'Śmierci', value: () => number(d.deaths) },
+    { key: 'mob_kills', icon: Swords, label: 'Zabójstwa mobów', value: () => number(d.mob_kills) },
+    { key: 'player_kills', icon: Swords, label: 'Zabójstwa graczy', value: () => number(d.player_kills) },
+    { key: 'distance', icon: Footprints, label: 'Przebyty dystans', value: () => `${number(d.distance_km)} km` },
+    { key: 'blocks_mined', icon: Pickaxe, label: 'Wydobyte bloki', value: () => number(d.blocks_mined) },
+    { key: 'time_since_death', icon: Timer, label: 'Czas od śmierci', value: () => formatDuration(d.time_since_death_seconds) },
+    { key: 'jumps', icon: Footprints, label: 'Skoki', value: () => number(d.jumps) },
   ]
+  // the owner can hide each number; hidden ones are not even sent by the server
+  return all.filter((m) => !d.tiles || d.tiles.includes(m.key)).map((m) => ({ ...m, value: m.value() }))
 })
 
 const CATEGORIES = [
@@ -101,9 +116,16 @@ const CATEGORIES = [
 ]
 // Every list can show an icon: blocks/items use their texture, mobs use their spawn egg
 // (the backend resolves both). Missing icons are hidden by the <img> error handler.
+const matches = (item, q) => item.id.toLowerCase().includes(q) || itemLabel(item.id).toLowerCase().includes(q)
 const lists = computed(() => CATEGORIES
-  .map(([key, label]) => ({ key, label, items: data.value?.top?.[key] || [] }))
-  .filter((category) => category.items.length))
+  .map(([key, label]) => {
+    const all = data.value?.top?.[key] || []
+    const q = (queries[key] || '').trim().toLowerCase().replaceAll(' ', '_')
+    const qSpaced = q.replaceAll('_', ' ')
+    const items = q ? all.filter((i) => matches(i, q) || matches(i, qSpaced)) : all.slice(0, SHOWN)
+    return { key, label, items, total: all.length }
+  })
+  .filter((category) => category.total))
 
 async function load() {
   if (!props.open || !props.playerUuid) return
@@ -111,6 +133,7 @@ async function load() {
   loading.value = true
   error.value = ''
   data.value = null
+  for (const k of Object.keys(queries)) delete queries[k]
   try {
     const result = await api.get(`/public/servers/${encodeURIComponent(props.serverKey)}/players/${encodeURIComponent(props.playerUuid)}/stats`)
     if (current === request) data.value = result
@@ -134,7 +157,14 @@ watch(() => [props.open, props.playerUuid, props.serverKey], load, { immediate: 
 .val { font-size: 19px; font-weight: 650; margin-top: 4px; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
 .listcard { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 11px 13px; background: var(--surface); }
-.listcard h4 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }
+.listcard h4 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.search { position: relative; margin-bottom: 6px; }
+.search svg { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; color: var(--muted); pointer-events: none; }
+.search .input { height: 30px; padding-left: 29px; font-size: 12.5px; }
+.items.scroll { max-height: 300px; overflow-y: auto; margin-right: -6px; padding-right: 6px; }
+.none { padding: 6px 0; }
+.more { padding-top: 6px; border-top: 1px solid var(--border); }
 .item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; border-top: 1px solid var(--border); font-size: 13px; }
 .item:first-of-type { border-top: 0; }
 .iname { display: flex; align-items: center; gap: 8px; min-width: 0; }

@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest an idea or improvement for Varden.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe what you are trying to do and what makes it hard today.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How you imagine it could work in the panel.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - "No"
+        - Yes – I can open a pull request
+        - Maybe, with some guidance
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Links, screenshots of similar features in other tools, etc.

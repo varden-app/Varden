@@ -26,7 +26,7 @@ export function confirmDialog({ title, message = '', confirmText = 'Potwierdź',
 }
 
 // ---------------------------------------------------------------- theme
-const saved = (() => { try { return (localStorage.getItem('varden-theme') ?? localStorage.getItem('minenode-theme')) } catch { return null } })()
+const saved = (() => { try { return localStorage.getItem('varden-theme') } catch { return null } })()
 export const ui = reactive({ theme: saved || 'dark', sidebarOpen: false })
 export function applyTheme() {
   document.documentElement.dataset.theme = ui.theme
