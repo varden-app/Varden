@@ -13,6 +13,72 @@ from fastapi import HTTPException
 TEXT_LIMIT = 4 * 1024 * 1024
 STORED_EXT = {".jar", ".zip", ".gz", ".png", ".jpg", ".jpeg", ".mrpack", ".xz", ".7z", ".mca"}
 
+_size_lock = threading.Lock()
+_versions: dict[str, int] = {}
+_dir_sizes: dict[str, dict[str, int]] = {}
+_scan_locks: dict[str, threading.Lock] = {}
+
+
+def _root_key(root: Path) -> str:
+    return str(root.resolve())
+
+
+def version(root: Path) -> int:
+    key = _root_key(root)
+    with _size_lock:
+        return _versions.get(key, 0)
+
+
+def invalidate(root: Path) -> int:
+    """Drop cached folder sizes for `root` in memory without touching the disk."""
+    key = _root_key(root)
+    with _size_lock:
+        ver = _versions.get(key, 0) + 1
+        _versions[key] = ver
+        _dir_sizes.pop(key, None)
+        return ver
+
+
+def forget(root: Path) -> None:
+    """Remove all cached size state for a deleted server directory."""
+    key = _root_key(root)
+    with _size_lock:
+        _dir_sizes.pop(key, None)
+        _versions.pop(key, None)
+        _scan_locks.pop(key, None)
+
+
+def _scan_tree(start_path: Path, start_rel: str) -> tuple[int, dict[str, int]]:
+    """Iteratively compute recursive folder sizes bottom-up without following symlinks."""
+    order: list[tuple[str, str | None]] = []
+    direct: dict[str, int] = {}
+    stack: list[tuple[str, str, str | None]] = [(str(start_path), start_rel, None)]
+    while stack:
+        fs_path, rel_path, parent_rel = stack.pop()
+        order.append((rel_path, parent_rel))
+        total_files = 0
+        try:
+            with os.scandir(fs_path) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            sub_rel = f"{rel_path}/{entry.name}" if rel_path else entry.name
+                            stack.append((entry.path, sub_rel, rel_path))
+                        else:
+                            total_files += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        direct[rel_path] = total_files
+    sizes: dict[str, int] = {}
+    for rel_path, parent_rel in reversed(order):
+        subtotal = direct[rel_path]
+        sizes[rel_path] = subtotal
+        if parent_rel is not None:
+            direct[parent_rel] += subtotal
+    return sizes.get(start_rel, 0), sizes
+
 
 def resolve(root: Path, rel: str | None) -> Path:
     root = root.resolve()
@@ -28,24 +94,88 @@ def rel_of(root: Path, p: Path) -> str:
 
 
 def list_dir(root: Path, rel: str) -> dict:
-    d = resolve(root, rel)
+    root_resolved = root.resolve()
+    d = resolve(root_resolved, rel)
     if not d.exists():
         raise HTTPException(404, "Folder nie istnieje")
     if not d.is_dir():
         raise HTTPException(400, "To nie jest folder")
+    key = str(root_resolved)
+    base_rel = rel_of(root_resolved, d) if d != root_resolved else ""
+    with _size_lock:
+        ver = _versions.get(key, 0)
+        cached = dict(_dir_sizes.get(key, {}))
     entries = []
     with os.scandir(d) as it:
         for e in it:
             try:
+                is_dir = e.is_dir(follow_symlinks=False)
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
+            if is_dir:
+                child_rel = f"{base_rel}/{e.name}" if base_rel else e.name
+                size = cached.get(child_rel)
+            else:
+                size = st.st_size
             entries.append({
-                "name": e.name, "dir": e.is_dir(follow_symlinks=False),
-                "size": st.st_size if not e.is_dir(follow_symlinks=False) else None, "mtime": st.st_mtime,
+                "name": e.name, "dir": is_dir,
+                "size": size, "mtime": st.st_mtime,
             })
     entries.sort(key=lambda x: (not x["dir"], x["name"].lower()))
-    return {"path": rel_of(root, d) if d != root.resolve() else "", "entries": entries}
+    return {"path": base_rel, "rev": ver, "entries": entries}
+
+
+def dir_sizes(root: Path, rel: str = "", *, refresh: bool = False) -> dict:
+    """Compute recursive sizes of immediate subdirectories under `rel` on demand."""
+    root_resolved = root.resolve()
+    d = resolve(root_resolved, rel)
+    if not d.exists():
+        raise HTTPException(404, "Folder nie istnieje")
+    if not d.is_dir():
+        raise HTTPException(400, "To nie jest folder")
+    key = str(root_resolved)
+    base_rel = rel_of(root_resolved, d) if d != root_resolved else ""
+    with _size_lock:
+        scan_lock = _scan_locks.setdefault(key, threading.Lock())
+    with scan_lock:
+        if refresh:
+            invalidate(root_resolved)
+        with _size_lock:
+            ver_before = _versions.get(key, 0)
+        child_dirs: list[tuple[str, str, Path]] = []
+        direct_files = 0
+        with os.scandir(d) as it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        child_rel = f"{base_rel}/{e.name}" if base_rel else e.name
+                        child_dirs.append((e.name, child_rel, Path(e.path)))
+                    else:
+                        direct_files += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+        result: dict[str, int] = {}
+        missing: list[tuple[str, str, Path]] = []
+        with _size_lock:
+            cached = _dir_sizes.get(key, {}) if _versions.get(key, 0) == ver_before else {}
+            base_cached = base_rel in cached
+            for name, child_rel, child_path in child_dirs:
+                if child_rel in cached:
+                    result[name] = cached[child_rel]
+                else:
+                    missing.append((name, child_rel, child_path))
+        new_sizes: dict[str, int] = {}
+        for name, child_rel, child_path in missing:
+            total, tree_sizes = _scan_tree(child_path, child_rel)
+            result[name] = total
+            new_sizes.update(tree_sizes)
+        if missing or not base_cached:
+            new_sizes[base_rel] = direct_files + sum(result.values())
+            with _size_lock:
+                if _versions.get(key, 0) == ver_before:
+                    _dir_sizes.setdefault(key, {}).update(new_sizes)
+        return {"path": base_rel, "rev": ver_before, "sizes": result}
 
 
 def is_text(path: Path) -> bool:

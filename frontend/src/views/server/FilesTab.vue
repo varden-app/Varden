@@ -13,6 +13,7 @@
       <button class="btn sm" @click="mkdir"><FolderPlus /> {{ $t('Folder') }}</button>
       <button class="btn sm" @click="newFile"><FilePlus /> {{ $t('Plik') }}</button>
       <label class="btn sm"><Upload /> {{ $t('Wgraj') }}<input type="file" multiple hidden @change="uploadFiles($event.target.files); $event.target.value = ''" /></label>
+      <button class="btn sm ghost icon" :title="$t('Odśwież listę i rozmiary folderów')" :disabled="loading || sizing" @click="load(true)"><RefreshCw :class="{ spin: loading || sizing }" /></button>
       <button class="btn sm primary" :title="$t('Pobierz wszystkie pliki serwera jako ZIP')" @click="download(`/servers/${id}/files/archive`)"><Download /> {{ $t('Pobierz wszystko') }}</button>
     </div>
 
@@ -40,7 +41,11 @@
                 <span class="ellipsis">{{ e.name }}</span>
               </div>
             </td>
-            <td class="num small muted">{{ e.dir ? '—' : formatBytes(e.size) }}</td>
+            <td class="num small muted">
+              <template v-if="e.size != null">{{ formatBytes(e.size) }}</template>
+              <span v-else-if="e.dir && sizing" :title="$t('Obliczanie rozmiaru folderu…')">…</span>
+              <template v-else>—</template>
+            </td>
             <td class="small muted">{{ formatDate(e.mtime) }}</td>
             <td @click.stop>
               <div class="row acts" style="gap: 2px; justify-content: flex-end">
@@ -73,8 +78,8 @@
   </div>
 </template>
 <script setup>
-import { computed, inject, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { HardDrive, ChevronRight, Trash2, FolderPlus, FilePlus, Upload, Download, Loader2, CornerLeftUp, Folder, FileText, FileCode2, FileArchive, FileImage, File, Coffee, PackageOpen, PenLine, Save, Settings } from 'lucide-vue-next'
+import { computed, inject, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { HardDrive, ChevronRight, Trash2, FolderPlus, FilePlus, Upload, Download, Loader2, CornerLeftUp, Folder, FileText, FileCode2, FileArchive, FileImage, File, Coffee, PackageOpen, PenLine, Save, Settings, RefreshCw } from 'lucide-vue-next'
 import Modal from '../../components/Modal.vue'
 import { api, download, uploadWithProgress } from '../../api'
 import { confirmDialog, toast, toastError } from '../../store'
@@ -85,6 +90,7 @@ const id = live.summary.id
 const path = ref('')
 const entries = ref([])
 const loading = ref(false)
+const sizing = ref(false)
 const selected = ref(new Set())
 const editor = ref(null)
 const ta = ref(null)
@@ -110,15 +116,110 @@ function iconFor(n) {
   return File
 }
 
-async function load() {
-  loading.value = true
+let loadSeq = 0
+let loadedServerRev = null
+let dirty = false
+let reloadTimer = null
+
+async function loadSizes(seq, targetPath, refresh = false) {
+  if (document.hidden) {
+    dirty = true
+    return
+  }
+  sizing.value = true
   try {
-    const r = await api.get(`/servers/${id}/files?path=${enc(path.value)}`)
-    entries.value = r.entries
-    selected.value = new Set()
-  } catch (e) { toastError(e) } finally { loading.value = false }
+    const res = await api.get(`/servers/${id}/files/sizes?path=${enc(targetPath)}${refresh ? '&refresh=1' : ''}`)
+    if (seq !== loadSeq) return
+    if (res.rev != null) loadedServerRev = res.rev
+    const sizes = res.sizes || {}
+    entries.value = entries.value.map((e) => (
+      e.dir && Object.prototype.hasOwnProperty.call(sizes, e.name)
+        ? { ...e, size: sizes[e.name] }
+        : e
+    ))
+  } catch (e) {
+    if (seq === loadSeq && e.status !== 404) toastError(e)
+  } finally {
+    if (seq === loadSeq) sizing.value = false
+  }
 }
-onMounted(load)
+
+async function load(forceRefresh = false) {
+  const force = forceRefresh === true
+  clearTimeout(reloadTimer)
+  reloadTimer = null
+  const seq = ++loadSeq
+  const targetPath = path.value
+  loading.value = true
+  sizing.value = false
+  dirty = false
+  try {
+    const r = await api.get(`/servers/${id}/files?path=${enc(targetPath)}`)
+    if (seq !== loadSeq) return
+    loadedServerRev = r.rev ?? null
+    entries.value = force
+      ? r.entries.map((e) => (e.dir ? { ...e, size: null } : e))
+      : r.entries
+    selected.value = new Set()
+    const needsSizes = force
+      ? entries.value.some((e) => e.dir)
+      : entries.value.some((e) => e.dir && e.size == null)
+    if (needsSizes) {
+      if (document.hidden) dirty = true
+      else loadSizes(seq, r.path, force)
+    }
+  } catch (e) {
+    if (seq === loadSeq && e.status === 404 && targetPath) {
+      path.value = ''
+      load(force)
+    } else if (seq === loadSeq) {
+      toastError(e)
+    }
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    if (reloadTimer) {
+      clearTimeout(reloadTimer)
+      reloadTimer = null
+      dirty = true
+    }
+    return
+  }
+  if (dirty) {
+    dirty = false
+    load()
+  } else if (!loading.value && !sizing.value && entries.value.some((e) => e.dir && e.size == null)) {
+    loadSizes(loadSeq, path.value, false)
+  }
+}
+
+watch(() => live.filesRev, () => {
+  if (live.filesServerRev != null && live.filesServerRev === loadedServerRev) return
+  if (document.hidden) {
+    dirty = true
+    return
+  }
+  clearTimeout(reloadTimer)
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null
+    if (document.hidden) dirty = true
+    else load()
+  }, 250)
+})
+
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  load()
+})
+onUnmounted(() => {
+  loadSeq++
+  clearTimeout(reloadTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 function go(p) { path.value = p; load() }
 
 async function openEntry(e) {

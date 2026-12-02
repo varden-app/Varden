@@ -868,6 +868,11 @@ class ServerInstance:
             logging.getLogger("varden").exception("install failed")
             self.set_job(None)
             self.set_state("offline" if self.cfg.installed else "install_failed")
+        finally:
+            from . import files as filesmod
+            rev = filesmod.invalidate(self.dir)
+            disklimit.forget(self.dir)
+            self.broadcast({"type": "files_changed", "rev": rev})
 
     def icon_version(self) -> int:
         """Changes whenever server-icon.png changes – lets the browser drop a cached icon."""
@@ -1577,6 +1582,9 @@ class Manager:
         if self.voice:
             self.voice.sync()
         await asyncio.to_thread(shutil.rmtree, inst.dir, True)
+        from . import files as filesmod
+        filesmod.forget(inst.dir)
+        disklimit.forget(inst.dir)
         (PANEL_DIR / "players" / f"{sid}.json").unlink(missing_ok=True)
         if delete_backups and self.backups:
             await asyncio.to_thread(self.backups.delete_all, sid)

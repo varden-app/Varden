@@ -38,6 +38,7 @@ from .properties import MANAGED_KEYS, read_properties, update_properties
 
 router = APIRouter(prefix="/api")
 manager: Manager  # injected by main
+export_jobs = packs.ExportManager()
 log = logging.getLogger("varden")
 
 
@@ -298,6 +299,16 @@ def dir_size(path: Path) -> int:
                 total += os.lstat(os.path.join(dirpath, f)).st_size
     _disk_cache[str(path)] = (time.time(), total)
     return total
+
+
+def notify_files_changed(inst: ServerInstance) -> int:
+    """Invalidate cached folder/disk sizes (memory-only, no disk I/O) and notify live viewers."""
+    rev = files.invalidate(inst.dir)
+    disklimit.forget(inst.dir)
+    _disk_cache.pop(str(inst.dir), None)
+    _disk_cache.pop(str(inst.dir.resolve()), None)
+    inst.broadcast({"type": "files_changed", "rev": rev})
+    return rev
 
 
 @router.get("/system")
@@ -722,6 +733,51 @@ async def export_server(sid: str, _: str = Depends(auth.require_user)):
     return FileResponse(path, filename=f"{inst.cfg.subdomain}.vardenpack",
                         media_type="application/octet-stream",
                         background=BackgroundTask(path.unlink, missing_ok=True))
+
+
+@router.post("/servers/{sid}/export/start")
+@run_errors
+async def start_export_server(sid: str, _: str = Depends(auth.require_user)):
+    """Start exporting a server package asynchronously so the UI can show progress."""
+    return export_jobs.start(inst_or_404(sid)).to_dict()
+
+
+@router.get("/servers/{sid}/export/{job_id}")
+async def export_status(sid: str, job_id: str, _: str = Depends(auth.require_user)):
+    """Poll progress of a running or recently finished server package export."""
+    try:
+        return export_jobs.get(sid, job_id).to_dict()
+    except KeyError as exc:
+        raise HTTPException(404, "Zadanie eksportu nie istnieje") from exc
+
+
+@router.get("/servers/{sid}/export/{job_id}/download")
+@run_errors
+async def download_export(sid: str, job_id: str, _: str = Depends(auth.require_user)):
+    """Stream a packed .vardenpack archive while updating sent-bytes progress."""
+    try:
+        job = export_jobs.get(sid, job_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Zadanie eksportu nie istnieje") from exc
+    stream = export_jobs.stream(job)
+    return StreamingResponse(
+        stream,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{job.filename}"',
+            "Content-Length": str(job.archive_size),
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.delete("/servers/{sid}/export/{job_id}")
+async def cancel_export(sid: str, job_id: str, _: str = Depends(auth.require_user)):
+    """Cancel an active export job and remove temporary archive files."""
+    with contextlib.suppress(KeyError):
+        export_jobs.cancel(sid, job_id)
+    return {"ok": True}
 
 
 @router.post("/servers/import")
@@ -1249,6 +1305,8 @@ async def backups_restore(sid: str, bid: str, location: Optional[str] = None, _:
         await manager.backups.restore(inst, bid, location)
     except FileNotFoundError:
         raise HTTPException(404, "Kopia nie istnieje")
+    files.invalidate(inst.dir)
+    disklimit.forget(inst.dir)
     return {"ok": True}
 
 
@@ -1426,6 +1484,13 @@ async def files_list(sid: str, path: str = "", _: str = Depends(auth.require_use
     return await asyncio.to_thread(files.list_dir, inst.dir, path)
 
 
+@router.get("/servers/{sid}/files/sizes")
+async def files_sizes(sid: str, path: str = "", refresh: bool = False, _: str = Depends(auth.require_user)):
+    inst = inst_or_404(sid)
+    inst.dir.mkdir(parents=True, exist_ok=True)
+    return await asyncio.to_thread(files.dir_sizes, inst.dir, path, refresh=refresh)
+
+
 @router.get("/servers/{sid}/files/content")
 async def files_read(sid: str, path: str, _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
@@ -1453,6 +1518,8 @@ async def files_write(sid: str, body: WriteBody, _: str = Depends(auth.require_u
     p.parent.mkdir(parents=True, exist_ok=True)
     from .store import atomic_write_text
     atomic_write_text(p, body.content)
+    files.invalidate(inst.dir)
+    disklimit.forget(inst.dir)
     return {"ok": True}
 
 
@@ -1476,6 +1543,7 @@ async def files_upload(sid: str, path: str = Form(""), files_: list[UploadFile] 
         with open(dest, "wb") as fh:
             await asyncio.to_thread(shutil.copyfileobj, up.file, fh, 1024 * 1024)
         saved.append(rel_name)
+    files.invalidate(inst.dir)
     disklimit.forget(inst.dir)
     return {"ok": True, "saved": saved}
 
@@ -1486,8 +1554,10 @@ class PathBody(BaseModel):
 
 @router.post("/servers/{sid}/files/mkdir")
 async def files_mkdir(sid: str, body: PathBody, _: str = Depends(auth.require_user)):
-    p = files.resolve(inst_or_404(sid).dir, body.path)
+    inst = inst_or_404(sid)
+    p = files.resolve(inst.dir, body.path)
     p.mkdir(parents=True, exist_ok=True)
+    files.invalidate(inst.dir)
     return {"ok": True}
 
 
@@ -1506,6 +1576,7 @@ async def files_rename(sid: str, body: RenameBody, _: str = Depends(auth.require
         raise HTTPException(409, "Plik o tej nazwie już istnieje")
     dst.parent.mkdir(parents=True, exist_ok=True)
     src.rename(dst)
+    files.invalidate(inst.dir)
     return {"ok": True}
 
 
@@ -1525,6 +1596,8 @@ async def files_delete(sid: str, body: PathsBody, _: str = Depends(auth.require_
             await asyncio.to_thread(shutil.rmtree, p)
         else:
             p.unlink(missing_ok=True)
+    files.invalidate(inst.dir)
+    disklimit.forget(inst.dir)
     return {"ok": True}
 
 
@@ -1544,6 +1617,7 @@ async def files_extract(sid: str, body: PathBody, _: str = Depends(auth.require_
         await asyncio.to_thread(work)
     except (ValueError, disklimit.DiskLimitError) as exc:
         raise HTTPException(400, str(exc))
+    files.invalidate(inst.dir)
     disklimit.forget(inst.dir)
     return {"ok": True}
 

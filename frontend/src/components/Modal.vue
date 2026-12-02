@@ -1,11 +1,11 @@
 <template>
   <Teleport to="body">
     <Transition name="fade">
-      <div v-if="open" class="overlay" @mousedown.self="$emit('close')">
+      <div v-if="open" class="overlay" @mousedown.self="closable && $emit('close')">
         <div class="modal card" :style="{ maxWidth: width }" role="dialog" aria-modal="true">
           <div class="modal-head">
             <h2 class="grow">{{ title }}</h2>
-            <button class="btn ghost sm icon" @click="$emit('close')"><X /></button>
+            <button v-if="closable" class="btn ghost sm icon" @click="$emit('close')"><X /></button>
           </div>
           <div class="modal-body"><slot /></div>
           <div v-if="$slots.footer" class="modal-foot"><slot name="footer" /></div>
@@ -17,9 +17,9 @@
 <script setup>
 import { onMounted, onUnmounted } from 'vue'
 import { X } from 'lucide-vue-next'
-const props = defineProps({ open: Boolean, title: String, width: { type: String, default: '520px' } })
+const props = defineProps({ open: Boolean, title: String, width: { type: String, default: '520px' }, closable: { type: Boolean, default: true } })
 const emit = defineEmits(['close'])
-const onKey = (e) => props.open && e.key === 'Escape' && emit('close')
+const onKey = (e) => props.open && props.closable && e.key === 'Escape' && emit('close')
 onMounted(() => window.addEventListener('keydown', onKey))
 onUnmounted(() => window.removeEventListener('keydown', onKey))
 </script>

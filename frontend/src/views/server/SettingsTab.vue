@@ -73,23 +73,87 @@
       <div class="card-head"><AlertOctagon class="hi" /><h3>{{ $t('Strefa niebezpieczna') }}</h3></div>
       <div class="card-body row wrap">
         <div class="grow"><b>{{ $t('Usuń serwer') }}</b><div class="small muted">{{ $t('Usuwa pliki serwera i jego kopie na dysku panelu. Nieodwracalne.') }}</div></div>
-        <button class="btn" :disabled="exporting || live.summary.state === 'online'" @click="exportServer"><Download /> {{ exporting ? $t('Eksportowanie…') : $t('Eksportuj .vardenpack') }}</button>
+        <button class="btn" :disabled="exporting || !['offline', 'crashed'].includes(live.summary.state)" @click="exportServer"><Download /> {{ exporting ? $t('Eksportowanie…') : $t('Eksportuj .vardenpack') }}</button>
         <button class="btn danger" @click="remove"><Trash2 /> {{ $t('Usuń serwer') }}</button>
       </div>
     </section>
+
+    <Modal :open="!!exp" :title="$t('Eksport paczki serwera')" width="480px" :closable="expCanClose" @close="closeExport">
+      <div v-if="exp" class="col" style="gap: 14px">
+        <div class="exp-steps">
+          <div class="exp-step" :class="{ active: exp.state === 'packing', done: ['ready', 'sending', 'done'].includes(exp.state) }">
+            <CheckCircle2 v-if="['ready', 'sending', 'done'].includes(exp.state)" class="si" />
+            <Loader2 v-else-if="exp.state === 'packing'" class="si spin" />
+            <Package v-else class="si" />
+            <span>{{ $t('1. Pakowanie') }}</span>
+          </div>
+          <div class="exp-sep" />
+          <div class="exp-step" :class="{ active: ['ready', 'sending'].includes(exp.state), done: exp.state === 'done' }">
+            <CheckCircle2 v-if="exp.state === 'done'" class="si" />
+            <Loader2 v-else-if="['ready', 'sending'].includes(exp.state)" class="si spin" />
+            <Download v-else class="si" />
+            <span>{{ $t('2. Wysyłanie') }}</span>
+          </div>
+        </div>
+
+        <div class="row" style="gap: 10px">
+          <CheckCircle2 v-if="exp.state === 'done'" class="exp-ico ok" />
+          <AlertTriangle v-else-if="exp.state === 'error' || exp.state === 'cancelled'" class="exp-ico warn" />
+          <Loader2 v-else class="exp-ico spin accent" />
+          <div class="grow" style="font-weight: 550">{{ expStatusText }}</div>
+          <div class="exp-pct num">{{ expPercent }}%</div>
+        </div>
+
+        <div class="progress exp-bar" :class="{ indeterminate: expIndeterminate, done: exp.state === 'done', warn: exp.state === 'error' || exp.state === 'cancelled' }">
+          <div :style="{ width: expPercent + '%' }" />
+        </div>
+
+        <div class="row tiny muted num">
+          <span v-if="exp.state === 'packing'">
+            {{ exp.pack_total ? `${formatBytes(exp.pack_done)} / ${formatBytes(exp.pack_total)}` : $t('Skanowanie plików…') }}
+          </span>
+          <span v-else-if="exp.state === 'ready' || exp.state === 'sending'">
+            {{ `${formatBytes(exp.sent_bytes)} / ${formatBytes(exp.archive_size)}` }}
+          </span>
+          <span v-else-if="exp.state === 'done'" class="ellipsis">
+            {{ `${exp.filename} · ${formatBytes(exp.archive_size)}` }}
+          </span>
+          <span class="spacer" />
+          <span v-if="exp.state === 'packing' && exp.files_total">
+            {{ $t('{done} / {total} plików', { done: exp.files_done, total: exp.files_total }) }}
+          </span>
+          <span v-else-if="['ready', 'sending'].includes(exp.state)" class="mono ellipsis">
+            {{ exp.filename }}
+          </span>
+        </div>
+
+        <div v-if="exp.state === 'error' && exp.error" class="callout warn small">
+          <AlertTriangle /><div>{{ $tm(exp.error) }}</div>
+        </div>
+        <div v-else-if="!expCanClose" class="tiny muted">
+          {{ $t('Nie zamykaj tej karty do czasu zakończenia eksportu.') }}
+        </div>
+      </div>
+      <template #footer>
+        <button v-if="!expCanClose" class="btn" :disabled="cancellingExport" @click="cancelExport">{{ $t('Anuluj') }}</button>
+        <button v-else class="btn primary" @click="closeExport">{{ $t('Zamknij') }}</button>
+      </template>
+    </Modal>
   </div>
 </template>
 <script setup>
-import { computed, inject, onMounted, reactive, ref } from 'vue'
+import { computed, inject, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Tag, RefreshCcw, Network, Blocks, Save, Wrench, Download, AlertOctagon, AlertTriangle, Trash2 } from 'lucide-vue-next'
+import { Tag, RefreshCcw, Network, Blocks, Save, Wrench, Download, AlertOctagon, AlertTriangle, Trash2, Loader2, CheckCircle2, Package } from 'lucide-vue-next'
 import DomainAddon from '../../components/DomainAddon.vue'
 import Toggle from '../../components/Toggle.vue'
 import VersionPicker from '../../components/VersionPicker.vue'
+import Modal from '../../components/Modal.vue'
 import { api, download } from '../../api'
 import { confirmDialog, toast, toastError } from '../../store'
 import { refreshFleet } from '../../servers'
-import { ENGINE_META } from '../../utils'
+import { ENGINE_META, formatBytes } from '../../utils'
+import { t } from '../../i18n'
 
 const live = inject('live')
 const reload = inject('reload')
@@ -105,8 +169,39 @@ const otherAddresses = computed(() => {
   return domains.filter((d) => d !== shown).map((d) => `${c.value.subdomain}.${d}`)
 })
 const saving = ref(false)
-const exporting = ref(false)
+const startingExport = ref(false)
+const cancellingExport = ref(false)
+const exp = ref(null)
 const re = reactive({ type: live.summary.type, mc_version: live.summary.mc_version, loader_version: null })
+
+const exporting = computed(() => startingExport.value || (!!exp.value && ['packing', 'ready', 'sending'].includes(exp.value.state)))
+const expCanClose = computed(() => !exp.value || !['packing', 'ready', 'sending'].includes(exp.value.state))
+const expPercent = computed(() => {
+  if (!exp.value) return 0
+  if (exp.value.state === 'done') return 100
+  if (exp.value.state === 'sending') return Math.round(exp.value.send_percent || 0)
+  if (exp.value.state === 'ready') return 0
+  return Math.round(exp.value.pack_percent || 0)
+})
+const expIndeterminate = computed(() => exp.value?.state === 'packing' && !exp.value.pack_total && !exp.value.files_total)
+const expStatusText = computed(() => {
+  switch (exp.value?.state) {
+    case 'packing': return t('Trwa pakowanie plików serwera…')
+    case 'ready': return t('Paczka gotowa – rozpoczynanie pobierania…')
+    case 'sending': return t('Trwa wysyłanie paczki…')
+    case 'done': return t('Eksport zakończony')
+    case 'cancelled': return t('Eksport anulowany')
+    case 'error': return t('Nie udało się wyeksportować paczki')
+    default: return ''
+  }
+})
+
+let pollTimer = null
+let pollToken = 0
+function stopPoll() {
+  pollToken += 1
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null }
+}
 
 onMounted(async () => {
   try {
@@ -116,6 +211,7 @@ onMounted(async () => {
     settings.value = s
   } catch (e) { toastError(e) }
 })
+onUnmounted(stopPoll)
 
 async function save() {
   saving.value = true
@@ -142,9 +238,67 @@ async function reinstall() {
   if (!ok) return
   try { await api.post(`/servers/${id}/reinstall`, { ...re }); router.push(`/servers/${id}/console`) } catch (e) { toastError(e) }
 }
+async function pollExport(jobId, token, failures = 0) {
+  if (token !== pollToken || !exp.value) return
+  try {
+    const r = await api.get(`/servers/${id}/export/${jobId}`)
+    if (token !== pollToken || !exp.value) return
+    let downloadTriggered = exp.value.downloadTriggered
+    if (r.state === 'ready' && !downloadTriggered) {
+      downloadTriggered = true
+      download(`/servers/${id}/export/${r.id}/download`)
+    }
+    exp.value = { ...r, downloadTriggered }
+    if (r.state === 'done') {
+      stopPoll()
+      toast(t('Paczka serwera została pobrana'), 'success')
+      return
+    }
+    if (r.state === 'error' || r.state === 'cancelled') {
+      stopPoll()
+      return
+    }
+    pollTimer = setTimeout(() => pollExport(jobId, token, 0), 300)
+  } catch (e) {
+    if (token !== pollToken || !exp.value) return
+    if (e.status === 404 || failures >= 5) {
+      stopPoll()
+      exp.value = { ...exp.value, state: 'error', error: e.message }
+      return
+    }
+    pollTimer = setTimeout(() => pollExport(jobId, token, failures + 1), 600)
+  }
+}
+
 async function exportServer() {
-  exporting.value = true
-  try { download(`/servers/${id}/export`); toast('Eksport rozpoczęty', 'success') } catch (e) { toastError(e) } finally { exporting.value = false }
+  if (exporting.value) return
+  stopPoll()
+  startingExport.value = true
+  try {
+    const job = await api.post(`/servers/${id}/export/start`)
+    exp.value = { ...job, downloadTriggered: false }
+    const token = ++pollToken
+    pollTimer = setTimeout(() => pollExport(job.id, token, 0), 250)
+  } catch (e) { toastError(e) } finally { startingExport.value = false }
+}
+
+async function cancelExport() {
+  const jid = exp.value?.id
+  cancellingExport.value = true
+  stopPoll()
+  try {
+    if (jid) await api.del(`/servers/${id}/export/${jid}`)
+  } catch {} finally {
+    cancellingExport.value = false
+    exp.value = null
+    toast(t('Eksport anulowany'), 'info', 2000)
+  }
+}
+
+function closeExport() {
+  if (!expCanClose.value) return
+  stopPoll()
+  exp.value = null
 }
 async function remove() {
   const ok = await confirmDialog({ title: 'Usunąć serwer?', message: 'Pliki serwera i kopie na dysku panelu zostaną trwale usunięte. Kopie w zewnętrznych miejscach (NAS, S3, WebDAV) zostaną zachowane.', confirmText: 'Usuń na zawsze', danger: true, typeToConfirm: live.summary.name })
@@ -156,4 +310,20 @@ async function remove() {
 .hi { width: 16px; height: 16px; color: var(--muted); }
 .danger-zone { border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
 .danger-zone .hi { color: var(--danger); }
+.exp-steps { display: flex; align-items: center; gap: 10px; }
+.exp-step { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 550; color: var(--muted); }
+.exp-step .si { width: 14px; height: 14px; }
+.exp-step.active { color: var(--text); }
+.exp-step.active .si { color: var(--accent); }
+.exp-step.done { color: var(--success); }
+.exp-sep { flex: 1; height: 1px; background: var(--border); }
+.exp-ico { width: 18px; height: 18px; flex: none; }
+.exp-ico.accent { color: var(--accent); }
+.exp-ico.ok { color: var(--success); }
+.exp-ico.warn { color: var(--warn); }
+.exp-pct { font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }
+.exp-bar { height: 10px; border-radius: 999px; }
+.exp-bar > div { border-radius: 999px; transition: width 0.25s ease; }
+.exp-bar.done > div { background: var(--success); }
+.exp-bar.warn > div { background: var(--warn); }
 </style>

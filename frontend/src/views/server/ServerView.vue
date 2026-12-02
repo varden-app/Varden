@@ -64,7 +64,7 @@ import { ENGINE_META, copyText } from '../../utils'
 const props = defineProps({ id: String })
 const router = useRouter()
 const route = useRoute()
-const live = reactive({ summary: null, config: null, console: [], stats: [], job: null, connected: false, pendingCount: 0, tick: 0 })
+const live = reactive({ summary: null, config: null, console: [], stats: [], job: null, connected: false, pendingCount: 0, tick: 0, filesRev: 0, filesServerRev: null })
 const pending = ref(false)
 let conn = null
 provide('live', live)
@@ -138,6 +138,10 @@ function onMessage(m) {
       loadPending()
       live.tick++
       break
+    case 'files_changed':
+      live.filesServerRev = m.rev ?? null
+      live.filesRev++
+      break
     case 'error':
       toast(m.message, 'error')
       break
@@ -146,7 +150,7 @@ function onMessage(m) {
 
 watch(() => props.id, (id) => {
   conn?.close()
-  Object.assign(live, { summary: null, config: null, console: [], stats: [], job: null, pendingCount: 0 })
+  Object.assign(live, { summary: null, config: null, console: [], stats: [], job: null, pendingCount: 0, filesRev: 0, filesServerRev: null })
   load()
   loadPending()
   conn = connectServer(id, onMessage, (st) => (live.connected = st === 'open'))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -51,11 +52,32 @@ async def lifespan(app: FastAPI):
         await manager.shutdown()
         await manager.proxy.stop()
         await manager.voice.stop()
+        api.export_jobs.close()
         await net.close()
 
 
 app = FastAPI(title=APP_NAME, version=VERSION, lifespan=lifespan, docs_url="/api/docs", redoc_url=None,
               openapi_url="/api/openapi.json")
+
+
+_SERVER_MUTATION_RE = re.compile(r"^/api/(?:servers|updates/servers)/([^/]+)(?:/(.*))?$")
+
+
+def _notify_server_mutation(path: str) -> None:
+    """Invalidate cached folder sizes in memory after a mutating panel call for a server."""
+    m = _SERVER_MUTATION_RE.match(path)
+    if not m:
+        return
+    sid = m.group(1)
+    rest = (m.group(2) or "").strip("/")
+    if rest in ("export", "public-page", "backups") or rest.startswith("export/"):
+        return
+    if rest.startswith("backups/") and not rest.endswith("/restore"):
+        return
+    mgr = getattr(api, "manager", None)
+    inst = mgr.instances.get(sid) if mgr else None
+    if inst is not None:
+        api.notify_files_changed(inst)
 
 
 @app.middleware("http")
@@ -66,6 +88,8 @@ async def security_middleware(request: Request, call_next):
         if request.headers.get("x-requested-with") != "varden":
             return JSONResponse({"detail": "Brak nagłówka X-Requested-With"}, status_code=403)
     response = await call_next(request)
+    if response.status_code < 400 and request.method not in ("GET", "HEAD", "OPTIONS"):
+        _notify_server_mutation(request.url.path)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")

@@ -1,16 +1,20 @@
 """Portable Varden server packages (.vardenpack)."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
-import shutil
-import time
 import re
+import shutil
+import threading
+import time
 import unicodedata
 import uuid
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal
 
 from .config import PANEL_DIR, SERVERS_DIR, TMP_DIR, VERSION
 from .models import ServerConfig
@@ -22,9 +26,16 @@ FORMAT = "vardenpack"
 SCHEMA = 1
 MAX_ENTRIES = 200_000
 MAX_UNCOMPRESSED = 100 * 1024 * 1024 * 1024  # 100 GiB, protects imports from zip bombs
+STORED_EXT = (".jar", ".zip", ".gz", ".png", ".jpg", ".mrpack", ".xz", ".7z")
+CHUNK_SIZE = 1024 * 1024
+STREAM_CHUNK_SIZE = 256 * 1024
 
 
 class PackError(RuntimeError):
+    pass
+
+
+class PackCancelled(PackError):
     pass
 
 
@@ -50,10 +61,37 @@ def _iter_server_files(root: Path):
             yield path, path.relative_to(root).as_posix()
 
 
-def create(inst: "ServerInstance") -> Path:
+def create(
+    inst: "ServerInstance",
+    *,
+    progress: Callable[[int, int, int, int], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> Path:
     """Create a self-contained package and return its temporary path."""
     if inst.running:
         raise PackError("Zatrzymaj serwer przed eksportem, aby zachować spójność świata")
+
+    entries: list[tuple[Path, str, int]] = []
+    for path, rel in _iter_server_files(inst.dir) or ():
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        entries.append((path, f"server/{rel}", size))
+    players = PANEL_DIR / "players" / f"{inst.cfg.id}.json"
+    if players.is_file():
+        try:
+            entries.append((players, "panel/players.json", players.stat().st_size))
+        except OSError:
+            pass
+
+    total_bytes = sum(size for _, _, size in entries)
+    total_files = len(entries)
+    bytes_done = 0
+    files_done = 0
+    if progress:
+        progress(0, total_bytes, 0, total_files)
+
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     out = TMP_DIR / f"{inst.cfg.subdomain}-{int(time.time())}-{uuid.uuid4().hex[:6]}.vardenpack"
     manifest = {
@@ -64,14 +102,251 @@ def create(inst: "ServerInstance") -> Path:
         "server_config": inst.cfg.model_dump(mode="json"),
         "contents": "server/",
     }
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zf:
-        zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-        for path, rel in _iter_server_files(inst.dir) or ():
-            zf.write(path, f"server/{rel}")
-        players = PANEL_DIR / "players" / f"{inst.cfg.id}.json"
-        if players.is_file():
-            zf.write(players, "panel/players.json")
+    try:
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=5, allowZip64=True) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+            for path, arcname, size in entries:
+                if cancel is not None and cancel.is_set():
+                    raise PackCancelled("Eksport anulowany")
+                try:
+                    zi = zipfile.ZipInfo.from_file(path, arcname, strict_timestamps=False)
+                    zi.compress_type = (
+                        zipfile.ZIP_STORED if path.suffix.lower() in STORED_EXT else zipfile.ZIP_DEFLATED
+                    )
+                    with open(path, "rb") as src, zf.open(zi, "w", force_zip64=size >= zipfile.ZIP64_LIMIT) as dst:
+                        while chunk := src.read(CHUNK_SIZE):
+                            if cancel is not None and cancel.is_set():
+                                raise PackCancelled("Eksport anulowany")
+                            dst.write(chunk)
+                            bytes_done += len(chunk)
+                            if progress:
+                                progress(min(bytes_done, total_bytes), total_bytes, files_done, total_files)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                files_done += 1
+                if progress:
+                    progress(min(bytes_done, total_bytes), total_bytes, files_done, total_files)
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
+
+    if progress:
+        progress(total_bytes, total_bytes, total_files, total_files)
     return out
+
+
+@dataclass
+class ExportJob:
+    """State of a server package export (packing + HTTP streaming)."""
+
+    id: str
+    server_id: str
+    filename: str
+    state: Literal["packing", "ready", "sending", "done", "error", "cancelled"] = "packing"
+    pack_done: int = 0
+    pack_total: int = 0
+    files_done: int = 0
+    files_total: int = 0
+    archive_size: int = 0
+    sent_bytes: int = 0
+    error: str | None = None
+    path: Path | None = None
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    task: asyncio.Task | None = None
+
+    def cleanup_file(self) -> None:
+        if self.path is not None:
+            with contextlib.suppress(OSError):
+                self.path.unlink(missing_ok=True)
+            self.path = None
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.state in ("ready", "sending", "done"):
+            pack_percent = 100.0
+        elif self.pack_total > 0:
+            pack_percent = round(min(100.0, self.pack_done * 100.0 / self.pack_total), 1)
+        elif self.files_total > 0:
+            pack_percent = round(min(100.0, self.files_done * 100.0 / self.files_total), 1)
+        else:
+            pack_percent = 0.0
+
+        if self.state == "done":
+            send_percent = 100.0
+        elif self.state == "sending" and self.archive_size > 0:
+            send_percent = round(min(100.0, self.sent_bytes * 100.0 / self.archive_size), 1)
+        else:
+            send_percent = 0.0
+
+        return {
+            "id": self.id,
+            "server_id": self.server_id,
+            "filename": self.filename,
+            "state": self.state,
+            "pack_done": self.pack_done,
+            "pack_total": self.pack_total,
+            "pack_percent": pack_percent,
+            "files_done": self.files_done,
+            "files_total": self.files_total,
+            "archive_size": self.archive_size,
+            "sent_bytes": self.sent_bytes,
+            "send_percent": send_percent,
+            "error": self.error,
+        }
+
+
+class ExportManager:
+    """Manages active and recent .vardenpack export jobs for progress polling and download."""
+
+    JOB_TTL = 300.0
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, ExportJob] = {}
+
+    def prune(self) -> None:
+        now = time.time()
+        expired = [
+            jid for jid, job in self._jobs.items()
+            if job.state not in ("packing", "sending") and now - job.updated_at > self.JOB_TTL
+        ]
+        for jid in expired:
+            job = self._jobs.pop(jid, None)
+            if job is not None:
+                job.cleanup_file()
+
+    def _schedule_prune(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop().call_later(self.JOB_TTL + 1.0, self.prune)
+
+    def start(self, inst: "ServerInstance") -> ExportJob:
+        self.prune()
+        if inst.running:
+            raise PackError("Zatrzymaj serwer przed eksportem, aby zachować spójność świata")
+        for existing in self._jobs.values():
+            if existing.server_id == inst.cfg.id and existing.state == "packing":
+                return existing
+        job = ExportJob(
+            id=uuid.uuid4().hex[:12],
+            server_id=inst.cfg.id,
+            filename=f"{inst.cfg.subdomain}.vardenpack",
+        )
+        self._jobs[job.id] = job
+        job.task = asyncio.create_task(self._run(inst, job), name=f"pack-export-{job.id}")
+        return job
+
+    async def _run(self, inst: "ServerInstance", job: ExportJob) -> None:
+        def on_progress(done: int, total: int, f_done: int, f_total: int) -> None:
+            job.pack_done = done
+            job.pack_total = total
+            job.files_done = f_done
+            job.files_total = f_total
+            job.updated_at = time.time()
+
+        try:
+            path = await asyncio.to_thread(create, inst, progress=on_progress, cancel=job.cancel_event)
+        except (PackCancelled, asyncio.CancelledError):
+            job.state = "cancelled"
+            job.cleanup_file()
+            job.updated_at = time.time()
+            self._schedule_prune()
+            return
+        except Exception as exc:  # noqa: BLE001
+            job.state = "error"
+            job.error = str(exc)
+            job.cleanup_file()
+            job.updated_at = time.time()
+            self._schedule_prune()
+            return
+
+        if job.cancel_event.is_set() or job.state == "cancelled":
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            job.state = "cancelled"
+            job.cleanup_file()
+            job.updated_at = time.time()
+            self._schedule_prune()
+            return
+
+        job.path = path
+        job.archive_size = path.stat().st_size
+        job.state = "ready"
+        job.updated_at = time.time()
+        self._schedule_prune()
+
+    def get(self, sid: str, job_id: str) -> ExportJob:
+        self.prune()
+        job = self._jobs.get(job_id)
+        if job is None or job.server_id != sid:
+            raise KeyError(job_id)
+        return job
+
+    def cancel(self, sid: str, job_id: str) -> ExportJob:
+        job = self.get(sid, job_id)
+        job.cancel_event.set()
+        if job.state in ("packing", "ready", "sending"):
+            prev = job.state
+            job.state = "cancelled"
+            job.updated_at = time.time()
+            if prev != "sending":
+                job.cleanup_file()
+        self._schedule_prune()
+        return job
+
+    def stream(self, job: ExportJob) -> AsyncIterator[bytes]:
+        """Validate readiness synchronously and return an async byte-chunk iterator."""
+        if job.state != "ready" or job.path is None or not job.path.is_file():
+            raise PackError("Paczka eksportu nie jest gotowa do pobrania")
+        path = job.path
+        job.state = "sending"
+        job.sent_bytes = 0
+        job.updated_at = time.time()
+
+        async def _chunks() -> AsyncIterator[bytes]:
+            fh = None
+            try:
+                fh = await asyncio.to_thread(open, path, "rb")
+                while not job.cancel_event.is_set():
+                    chunk = await asyncio.to_thread(fh.read, STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    job.sent_bytes += len(chunk)
+                    job.updated_at = time.time()
+                    yield chunk
+                if job.cancel_event.is_set():
+                    job.state = "cancelled"
+                elif job.sent_bytes >= job.archive_size:
+                    job.state = "done"
+                else:
+                    job.state = "error"
+                    job.error = "Przerwano wysyłanie pliku"
+                job.updated_at = time.time()
+            except (asyncio.CancelledError, GeneratorExit):
+                if job.state == "sending":
+                    job.state = "cancelled"
+                    job.updated_at = time.time()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                job.state = "error"
+                job.error = str(exc)
+                job.updated_at = time.time()
+                raise
+            finally:
+                if fh is not None:
+                    with contextlib.suppress(OSError):
+                        fh.close()
+                job.cleanup_file()
+                self._schedule_prune()
+
+        return _chunks()
+
+    def close(self) -> None:
+        for job in list(self._jobs.values()):
+            job.cancel_event.set()
+            if job.task and not job.task.done():
+                job.task.cancel()
+            job.cleanup_file()
+        self._jobs.clear()
 
 
 def _read_manifest(zf: zipfile.ZipFile) -> dict:
