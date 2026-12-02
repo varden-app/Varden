@@ -36,7 +36,7 @@
           <div v-for="item in c.items" :key="item.id" class="item">
             <span class="iname">
               <img v-if="!failedIcons.has(item.id)" :src="iconUrl(item.id)" @error="failIcon(item.id)" loading="lazy" alt="" />
-              <span class="ellipsis" :title="item.id">{{ itemLabel(item.id) }}</span>
+              <span class="ellipsis" :title="DEATH_CAUSE_LABELS[item.id] ? itemLabel(item.id) : item.id">{{ itemLabel(item.id) }}</span>
             </span>
             <span class="count num">{{ number(item.count) }}</span>
           </div>
@@ -74,12 +74,44 @@ const queries = reactive({})
 const SHOWN = 8  // items of a list shown without searching
 let request = 0
 
+const DEATH_CAUSE_LABELS = {
+  'cause:fall': 'Upadek z wysokości',
+  'cause:fly_into_wall': 'Energia kinetyczna (Elytra)',
+  'cause:lava': 'Lawa',
+  'cause:hot_floor': 'Blok magmy',
+  'cause:fire': 'Ogień',
+  'cause:drown': 'Utonięcie',
+  'cause:in_wall': 'Uduszenie w ścianie',
+  'cause:cramming': 'Zgniecenie w tłoku',
+  'cause:anvil': 'Spadające kowadło',
+  'cause:falling_block': 'Spadający blok',
+  'cause:stalactite': 'Spadający stalaktyt',
+  'cause:stalagmite': 'Stalagmit',
+  'cause:cactus': 'Kaktus',
+  'cause:sweet_berry_bush': 'Krzak słodkich jagód',
+  'cause:freeze': 'Zamarznięcie',
+  'cause:starve': 'Głód',
+  'cause:out_of_world': 'Pustka (Void)',
+  'cause:outside_border': 'Granica świata',
+  'cause:lightning': 'Piorun',
+  'cause:explosion': 'Eksplozja',
+  'cause:bad_respawn_point': 'Łóżko / kotwica odrodzenia',
+  'cause:fireworks': 'Fajerwerki',
+  'cause:wither': 'Efekt Withera',
+  'cause:magic': 'Magia',
+  'cause:dragon_breath': 'Oddech smoka',
+  'cause:dryout': 'Odwodnienie',
+  'cause:generic': 'Komenda /kill lub inna',
+  'minecraft:player': 'Gracz (PvP)',
+}
+
 const headUrl = computed(() => `/api/public/servers/${encodeURIComponent(props.serverKey)}/head/${encodeURIComponent(data.value?.name || props.playerName)}?size=64`)
 const number = (value) => Number(value || 0).toLocaleString()
 const iconUrl = (id) => `/api/public/servers/${encodeURIComponent(props.serverKey)}/texture?id=${encodeURIComponent(id)}`
 const failIcon = (id) => failedIcons.add(id)
 const itemLabel = (id) => {
   if (!id) return ''
+  if (DEATH_CAUSE_LABELS[id]) return t(DEATH_CAUSE_LABELS[id])
   const split = String(id).indexOf(':')
   const namespace = split >= 0 ? id.slice(0, split) : 'minecraft'
   const name = split >= 0 ? id.slice(split + 1) : id
@@ -116,7 +148,12 @@ const CATEGORIES = [
 ]
 // Every list can show an icon: blocks/items use their texture, mobs use their spawn egg
 // (the backend resolves both). Missing icons are hidden by the <img> error handler.
-const matches = (item, q) => item.id.toLowerCase().includes(q) || itemLabel(item.id).toLowerCase().includes(q)
+const matches = (item, q) => {
+  const pl = DEATH_CAUSE_LABELS[item.id]
+  return item.id.toLowerCase().includes(q)
+    || itemLabel(item.id).toLowerCase().includes(q)
+    || (pl && pl.toLowerCase().includes(q))
+}
 const lists = computed(() => CATEGORIES
   .map(([key, label]) => {
     const all = data.value?.top?.[key] || []

@@ -1307,6 +1307,7 @@ async def backups_restore(sid: str, bid: str, location: Optional[str] = None, _:
         raise HTTPException(404, "Kopia nie istnieje")
     files.invalidate(inst.dir)
     disklimit.forget(inst.dir)
+    playerstats.forget(inst.dir)
     return {"ok": True}
 
 

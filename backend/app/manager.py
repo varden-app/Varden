@@ -1585,6 +1585,7 @@ class Manager:
         from . import files as filesmod
         filesmod.forget(inst.dir)
         disklimit.forget(inst.dir)
+        playerstats.forget(inst.dir)
         (PANEL_DIR / "players" / f"{sid}.json").unlink(missing_ok=True)
         if delete_backups and self.backups:
             await asyncio.to_thread(self.backups.delete_all, sid)

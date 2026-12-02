@@ -100,6 +100,38 @@ _PLURALS = {
 }
 _TEXTURE_VARIANTS = ("_top", "_side", "_bottom", "_item")
 
+# Synthetic death causes (from server logs) and non-block entities resolved via vanilla textures.
+_SPECIAL_ICON_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "cause:fall": ("minecraft:feather", "minecraft:leather_boots"),
+    "cause:fly_into_wall": ("minecraft:elytra", "minecraft:feather"),
+    "cause:lava": ("minecraft:lava_bucket",),
+    "cause:hot_floor": ("minecraft:magma_block", "minecraft:lava_bucket"),
+    "cause:fire": ("minecraft:campfire", "minecraft:fire_charge", "minecraft:flint_and_steel"),
+    "cause:drown": ("minecraft:water_bucket",),
+    "cause:in_wall": ("minecraft:gravel", "minecraft:sand", "minecraft:cobblestone"),
+    "cause:cramming": ("minecraft:piston", "minecraft:cobblestone"),
+    "cause:anvil": ("minecraft:anvil",),
+    "cause:falling_block": ("minecraft:sand", "minecraft:gravel"),
+    "cause:stalactite": ("minecraft:pointed_dripstone", "minecraft:dripstone_block", "minecraft:cobblestone"),
+    "cause:stalagmite": ("minecraft:pointed_dripstone", "minecraft:dripstone_block", "minecraft:cobblestone"),
+    "cause:cactus": ("minecraft:cactus",),
+    "cause:sweet_berry_bush": ("minecraft:sweet_berries", "minecraft:cactus"),
+    "cause:freeze": ("minecraft:powder_snow_bucket", "minecraft:packed_ice", "minecraft:snowball"),
+    "cause:starve": ("minecraft:rotten_flesh",),
+    "cause:out_of_world": ("minecraft:bedrock", "minecraft:ender_pearl"),
+    "cause:outside_border": ("minecraft:barrier", "minecraft:bedrock"),
+    "cause:lightning": ("minecraft:lightning_rod", "minecraft:nether_star"),
+    "cause:explosion": ("minecraft:tnt",),
+    "cause:bad_respawn_point": ("minecraft:respawn_anchor", "minecraft:obsidian"),
+    "cause:fireworks": ("minecraft:firework_rocket",),
+    "cause:wither": ("minecraft:wither_rose", "minecraft:soul_sand"),
+    "cause:magic": ("minecraft:brewing_stand", "minecraft:experience_bottle"),
+    "cause:dragon_breath": ("minecraft:dragon_breath", "minecraft:ender_pearl"),
+    "cause:dryout": ("minecraft:sponge", "minecraft:dead_bush"),
+    "cause:generic": ("minecraft:bone",),
+    "minecraft:player": ("minecraft:diamond_sword", "minecraft:iron_sword"),
+}
+
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _STATE_LOCK = threading.Lock()
 _PACKS_LOCK = threading.Lock()
@@ -312,7 +344,7 @@ class IconPack:
             flat=flat,
         )
 
-    def resolve_blob(self, item_id: str) -> int | None:
+    def _resolve_direct(self, item_id: str) -> int | None:
         item_id = str(item_id or "").strip()
         if not item_id or len(item_id) > 128:
             return None
@@ -324,6 +356,20 @@ class IconPack:
             return idx
         for candidate in _candidates(item_id):
             idx = self.flat.get(candidate)
+            if idx is not None:
+                return idx
+        return None
+
+    def resolve_blob(self, item_id: str) -> int | None:
+        item_id = str(item_id or "").strip()
+        if not item_id or len(item_id) > 128:
+            return None
+        idx = self._resolve_direct(item_id)
+        if idx is not None:
+            return idx
+        canon = item_id if ":" in item_id else f"minecraft:{item_id}"
+        for alt in _SPECIAL_ICON_FALLBACKS.get(canon, ()):
+            idx = self._resolve_direct(alt)
             if idx is not None:
                 return idx
         return None

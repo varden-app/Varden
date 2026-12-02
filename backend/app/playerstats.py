@@ -1,16 +1,21 @@
 """Per-player statistics derived from the server logs and world stats files.
 
-Vanilla writes the death broadcast to the log, so deaths are counted from those lines.
-Since 1.13 every engine also writes a per-player ``<uuid>.json`` into ``<level-name>/stats``;
-that file is the source of the richer statistics shown on the public page.
+Vanilla writes every death broadcast to the log, including environmental causes (falling, lava,
+drowning, anvil, etc.) that are omitted from ``stats/<uuid>.json``. Since 1.13 every engine also
+writes per-player ``<uuid>.json`` into ``<level-name>/stats``; that file provides mobs, blocks
+and items on the public page.
 
-Both the current ``latest.log`` and rotated logs are read; the current file is consumed
-incrementally so refreshing the public page does not re-read the whole session.
+Each rotated log file is analyzed once and persisted in ``CACHE_DIR/logdeaths`` so panel
+restarts and page refreshes never re-scan old archives; ``latest.log`` is read incrementally by
+byte offset and file-head hash.
 """
 from __future__ import annotations
 
+import contextlib
 import gzip
+import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -18,16 +23,24 @@ import uuid as uuidlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 
+from .config import CACHE_DIR
+
 if TYPE_CHECKING:
     from .manager import ServerInstance
 
+LOG_CACHE_SCHEMA = 1
+HEAD_FINGERPRINT_BYTES = 512
+
 # "2026-11-19-3.log" / "2026-11-19-3.log.gz" – Minecraft's rotated logs. debug.log and
 # other files in logs/ are deliberately ignored (they can repeat the same lines).
-_ROTATED_LOG = re.compile(r"^\d{4}-\d{2}-\d{2}-\d+\.log(?:\.gz)?$", re.I)
+_ROTATED_LOG = re.compile(r"^(\d{4})-(\d{2})-(\d{2})-(\d+)\.log(?:\.gz)?$", re.I)
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_MC_CODE = re.compile(r"§[0-9A-FK-ORa-fk-or]")
+_MC_CODE = re.compile(r"§(?:#[0-9A-Fa-f]{6}|[Xx](?:§[0-9A-Fa-f]){6}|[0-9A-FK-ORXa-fk-orx])")
 _SYSTEM_PREFIX = re.compile(r"^(?:\[Not Secure\]\s*|System chat:\s*)+")
 _BRACKET_PREFIX = re.compile(r"^(?:\[[^\]]*\]\s*)+")
+_TRUNCATED_PREFIX = re.compile(r"^Actually, message was too long to deliver fully\. Sorry! Here's stripped version:\s*")
+_NON_INFO_HEADER = re.compile(r"(?:^|[/\s\[])(?:WARN(?:ING)?|ERROR|FATAL|SEVERE|DEBUG|TRACE)\](?:\s|$)", re.I)
+_CHAT_HEADER = re.compile(r"Async Chat Thread", re.I)
 
 # Statistics files are named after the player's UUID, and "UUID of player X is ..." is logged
 # on every join (premium and offline mode alike).
@@ -36,109 +49,352 @@ _LOG_UUID = re.compile(r"UUID of player (\S+) is ([0-9a-fA-F-]{32,36})")
 _VERSION = re.compile(r"^\s*(\d+)\.(\d+)")
 
 # Vanilla names the victim first, e.g. "Steve was slain by Zombie", "Alex drowned".
-_VICTIM = re.compile(r"^(?P<name>[^\s:]{1,40})\s+(?P<rest>\S.*)$")
-_KILLED = (
-    r"slain|shot|killed|blown\s+up|pricked|struck|impaled|fireballed|pummeled|squashed|"
-    r"skewered|smashed|obliterated|doomed\s+to\s+fall|frozen|burnt|doused\s+in|poked|squished|"
-    r"stung|spit\s+on|roasted|exploded|murdered|assassinated|eliminated"
+_VICTIM = re.compile(r"^(?P<name>[^\s:<>[\]*/()\"']{1,32})\s+(?P<rest>\S.*)$")
+
+# Specific environmental & non-mob death causes (ordered before generic / entity-kill patterns).
+_CAUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (cause_id, re.compile(pattern, re.I))
+    for cause_id, pattern in (
+        ("cause:bad_respawn_point", r"^(?:was|got|has\s+been)\s+killed\s+by\s+\[Intentional\s+Game\s+Design\]"),
+        ("cause:anvil", r"^(?:was|got|has\s+been)\s+squashed\s+by\s+a\s+falling\s+anvil\b"),
+        ("cause:falling_block", r"^(?:was|got|has\s+been)\s+squashed\s+by\s+a\s+falling\s+block\b"),
+        ("cause:cramming", r"^(?:was|got|has\s+been)\s+(?:squished\s+too\s+much|squashed\s+too\s+much|crushed\s+overmuch)\b"),
+        ("cause:stalactite", r"^(?:was|got|has\s+been)\s+skewered\s+by\s+a\s+falling\s+stalactite\b"),
+        ("cause:stalagmite", r"^(?:was|got|has\s+been)\s+impaled\s+on\s+a\s+stalagmite\b"),
+        ("cause:sweet_berry_bush", r"^(?:was|got|has\s+been)\s+poked\s+to\s+death\s+by\s+a\s+sweet\s+berry\s+bush\b"),
+        ("cause:cactus", r"^(?:(?:was|got|has\s+been)\s+pricked\s+to\s+death|walked\s+into\s+a\s+cactus)\b"),
+        ("cause:out_of_world", r"^(?:fell\s+out\s+of\s+the\s+world|didn't\s+want\s+to\s+live\s+in\s+the\s+same\s+world\s+as|(?:was|got|has\s+been)\s+knocked\s+into\s+the\s+void)\b"),
+        ("cause:outside_border", r"^(?:left\s+the\s+confines\s+of\s+this\s+world|walked\s+into\s+the\s+world\s+border)\b"),
+        ("cause:fall", r"^(?:hit\s+the\s+ground\s+too\s+hard|(?:was|got|has\s+been)\s+doomed\s+to\s+fall|fell\s+(?:from\s+a\s+high\s+place|off\b|while\s+climbing|out\s+of\s+the\s+water|too\s+far\b)|death\.fell\.accident\.water)\b"),
+        ("cause:fly_into_wall", r"^experienced\s+kinetic\s+energy\b"),
+        ("cause:lava", r"^(?:tried\s+to\s+swim\s+in\s+lava|walked\s+into\s+lava)\b"),
+        ("cause:hot_floor", r"^(?:discovered\s+(?:the\s+)?floor\s+was\s+lava|walked\s+into\s+(?:the\s+)?danger\s+zone)\b"),
+        ("cause:fire", r"^(?:went\s+up\s+in\s+flames|walked\s+into\s+fire|burn(?:ed|t)\s+to\s+death|(?:was|got|has\s+been)\s+burn(?:ed|t)\s+to\s+a\s+crisp)\b"),
+        ("cause:drown", r"^drowned\b"),
+        ("cause:in_wall", r"^suffocated\s+in\s+a\s+wall\b"),
+        ("cause:freeze", r"^(?:froze\s+to\s+death|(?:was|got|has\s+been)\s+frozen\s+to\s+death)\b"),
+        ("cause:starve", r"^starved\s+to\s+death\b"),
+        ("cause:lightning", r"^(?:was|got|has\s+been)\s+struck\s+by\s+lightning\b"),
+        ("cause:explosion", r"^blew\s+up\b"),
+        ("cause:fireworks", r"^went\s+off\s+with\s+a\s+bang\b"),
+        ("cause:wither", r"^withered\s+away\b"),
+        ("cause:magic", r"^(?:was|got|has\s+been)\s+killed\s+by\s+(?:even\s+more\s+)?magic\b"),
+        ("cause:dragon_breath", r"^(?:was|got|has\s+been)\s+roasted\s+in\s+dragon(?:'s)?\s+breath\b"),
+        ("cause:dryout", r"^died\s+from\s+dehydration\b"),
+        ("cause:generic", r"^(?:(?:died|has\s+died)(?:\s+because\s+of\s+\S.*)?|(?:was|got|has\s+been)\s+killed(?:\s+whil(?:st|e)\s+fighting\s+\S.*)?)$"),
+    )
 )
-_DEATH_REST = re.compile(
-    r"^(?:"
-    rf"(?:was|got|has\s+been)\s+(?:{_KILLED})\b"
-    r"|has\s+died\b|died\b|drowned\b|fell\b"
-    r"|hit\s+the\s+ground\s+too\s+hard\b|experienced\s+kinetic\s+energy\b"
-    r"|burned\s+to\s+death\b|burnt\s+to\s+death\b|went\s+up\s+in\s+flames\b"
-    r"|went\s+off\s+with\s+a\s+bang\b|starved\s+to\s+death\b|suffocated\s+in\s+a\s+wall\b"
-    r"|withered\s+away\b|froze\s+to\s+death\b|tried\s+to\s+swim\s+in\s+lava\b"
-    r"|walked\s+into\s+(?:fire|a\s+cactus|lava|danger\s+zone)\b"
-    r"|discovered\s+the\s+floor\s+was\s+lava\b"
-    r")",
+
+# Direct combat/entity kills (counted in total deaths here; per-entity breakdown comes from stats/*.json).
+_ENTITY_DEATH_RE = re.compile(
+    r"^(?:was|got|has\s+been)\s+(?:"
+    r"slain|shot|killed|blown\s+up|fireballed|pummeled|impaled|smashed|speared|"
+    r"stung|obliterated|squashed|skewered|poked|spit\s+on|slobbered\s+on|"
+    r"doused\s+in|exploded|murdered|assassinated|eliminated"
+    r")\b",
     re.I,
 )
 
-# path -> parsed state (counts + read offset for latest.log)
-_cache: dict[str, dict] = {}
+# resolved logs/ path -> persistent analysis state {"schema": 1, "files": {...}}
+_mem_cache: dict[str, dict] = {}
 _cache_lock = threading.Lock()
 
 
-def _count_line(raw: bytes, counts: dict[str, int]) -> None:
+def clear_cache() -> None:
+    """Drop the in-memory log analysis cache (disk cache files remain intact)."""
+    with _cache_lock:
+        _mem_cache.clear()
+
+
+def forget(server_dir: Path) -> None:
+    """Drop both in-memory and persistent on-disk log analysis cache for a server."""
+    logs = (Path(server_dir) / "logs").resolve()
+    key = str(logs)
+    cache_file = _cache_file_for(logs)
+    with _cache_lock:
+        _mem_cache.pop(key, None)
+        with contextlib.suppress(OSError):
+            cache_file.unlink()
+
+
+def classify_death(rest: str) -> str | None:
+    """Return a canonical `cause:*` id, `'entity'` for direct mob/player kills, or None."""
+    for cause_id, pattern in _CAUSE_PATTERNS:
+        if pattern.match(rest):
+            return cause_id
+    if _ENTITY_DEATH_RE.match(rest):
+        return "entity"
+    return None
+
+
+def _parse_line(
+    raw: bytes,
+    totals: dict[str, int],
+    causes: dict[str, dict[str, int]],
+    uuids: dict[str, list],
+) -> None:
     line = raw.decode("utf-8", "replace").rstrip("\r\n")
-    if "]: " in line:  # strip the full log prefix, including "System chat:" variants
-        line = line.split("]: ", 1)[1]
+    if um := _LOG_UUID.search(line):
+        canonical = _norm_uuid(um.group(2))
+        if canonical:
+            pname = um.group(1)
+            prev = uuids.get(canonical)
+            lowers = set(prev[1]) if prev else set()
+            lowers.add(pname.lower())
+            uuids[canonical] = [pname, sorted(lowers)]
+        return
+
+    if "]: " in line:
+        header, body = line.split("]: ", 1)
+        if _NON_INFO_HEADER.search(header + "]") or _CHAT_HEADER.search(header):
+            return
+        line = body
+
     line = _ANSI.sub("", line)
     line = _MC_CODE.sub("", line)
     line = _SYSTEM_PREFIX.sub("", line)
     line = _BRACKET_PREFIX.sub("", line)
-    m = _VICTIM.match(line)
-    if not m or not _DEATH_REST.match(m.group("rest")):
+    line = _TRUNCATED_PREFIX.sub("", line).strip()
+    if not line or line.startswith("<") or line.startswith("* "):
         return
+
+    m = _VICTIM.match(line)
+    if not m:
+        return
+    kind = classify_death(m.group("rest"))
+    if kind is None:
+        return
+
     name = m.group("name").lower()
-    counts[name] = counts.get(name, 0) + 1
+    totals[name] = totals.get(name, 0) + 1
+    if kind.startswith("cause:"):
+        bucket = causes.setdefault(name, {})
+        bucket[kind] = bucket.get(kind, 0) + 1
 
 
-def _scan_latest(path: Path, st, entry: dict | None) -> dict:
-    """Read only the new part of latest.log; a partial last line waits for its newline."""
-    inode = (st.st_dev, st.st_ino)
-    if entry and entry.get("inode") == inode and st.st_size >= entry.get("offset", 0):
-        if (st.st_size, st.st_mtime_ns) == (entry.get("size"), entry.get("mtime")):
-            return entry
-        counts = dict(entry["counts"])
-        start = entry["offset"]
-    else:  # first read or the log was rotated/truncated
-        counts = {}
-        start = 0
+def _cache_file_for(logs: Path) -> Path:
+    digest = hashlib.sha1(str(logs.resolve()).encode("utf-8")).hexdigest()[:20]
+    return CACHE_DIR / "logdeaths" / f"{digest}.json"
+
+
+def _load_disk_state(cache_file: Path) -> dict:
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("schema") == LOG_CACHE_SCHEMA and isinstance(data.get("files"), dict):
+            return {"schema": LOG_CACHE_SCHEMA, "files": data["files"]}
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    return {"schema": LOG_CACHE_SCHEMA, "files": {}}
+
+
+def _save_disk_state(cache_file: Path, state: dict) -> None:
+    payload = json.dumps(
+        {"schema": LOG_CACHE_SCHEMA, "files": state["files"]},
+        separators=(",", ":"),
+    )
+    with contextlib.suppress(OSError):
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_name(f".{cache_file.name}.{threading.get_ident()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, cache_file)
+
+
+def _rotated_sort_key(path: Path) -> tuple[int, int, int, int, str]:
+    m = _ROTATED_LOG.match(path.name)
+    if not m:
+        return (0, 0, 0, 0, path.name)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), path.name)
+
+
+def _parse_latest(path: Path, st, cached: dict | None) -> tuple[dict, bool]:
+    """Read only unread complete lines of latest.log, verifying file head hasn't changed."""
+    if cached and cached.get("size") == st.st_size and cached.get("mtime_ns") == st.st_mtime_ns:
+        return cached, False
+
+    old_offset = int(cached.get("offset", 0)) if cached else -1
+    old_head_len = int(cached.get("head_len", 0)) if cached else 0
+    old_head_sha1 = str(cached.get("head_sha1", "")) if cached else ""
+
     with path.open("rb") as fh:
+        resumable = False
+        if cached is not None and 0 <= old_offset <= st.st_size:
+            if old_offset == 0:
+                resumable = True
+            elif old_head_len > 0:
+                resumable = hashlib.sha1(fh.read(old_head_len)).hexdigest() == old_head_sha1
+
+        if resumable and cached is not None:
+            totals = {k: int(v) for k, v in (cached.get("totals") or {}).items()}
+            causes = {
+                k: {ck: int(cv) for ck, cv in v.items()}
+                for k, v in (cached.get("causes") or {}).items()
+            }
+            uuids = {
+                uid: [val[0], list(val[1])]
+                for uid, val in (cached.get("uuids") or {}).items()
+            }
+            start = old_offset
+        else:
+            totals = {}
+            causes = {}
+            uuids = {}
+            start = 0
+
         fh.seek(start)
         offset = start
         for raw in fh:
             if not raw.endswith(b"\n"):
                 break
             offset = fh.tell()
-            _count_line(raw, counts)
-    return {"inode": inode, "offset": offset, "counts": counts,
-            "size": st.st_size, "mtime": st.st_mtime_ns}
+            _parse_line(raw, totals, causes, uuids)
+
+        head_len = min(offset, HEAD_FINGERPRINT_BYTES)
+        if resumable and cached is not None and old_head_len == HEAD_FINGERPRINT_BYTES:
+            head_sha1 = old_head_sha1
+        elif head_len > 0:
+            fh.seek(0)
+            head_sha1 = hashlib.sha1(fh.read(head_len)).hexdigest()
+        else:
+            head_sha1 = ""
+
+    entry = {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "offset": offset,
+        "head_len": head_len,
+        "head_sha1": head_sha1,
+        "totals": totals,
+        "causes": causes,
+        "uuids": uuids,
+    }
+    changed = (
+        not resumable
+        or cached is None
+        or offset != old_offset
+        or cached.get("size") != st.st_size
+        or cached.get("mtime_ns") != st.st_mtime_ns
+    )
+    return entry, changed
 
 
-def _scan_rotated(path: Path, st, entry: dict | None) -> dict:
-    signature = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-    if entry and entry.get("signature") == signature:
-        return entry
-    counts: dict[str, int] = {}
+def _parse_rotated(path: Path, st, cached: dict | None) -> tuple[dict, bool]:
+    if cached and cached.get("size") == st.st_size and cached.get("mtime_ns") == st.st_mtime_ns:
+        return cached, False
+    totals: dict[str, int] = {}
+    causes: dict[str, dict[str, int]] = {}
+    uuids: dict[str, list] = {}
     opener = gzip.open if path.name.lower().endswith(".gz") else open
     with opener(path, "rb") as fh:
         for raw in fh:
-            _count_line(raw, counts)
-    return {"signature": signature, "counts": counts}
+            _parse_line(raw, totals, causes, uuids)
+    return {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "totals": totals,
+        "causes": causes,
+        "uuids": uuids,
+    }, True
 
 
-def _log_deaths(logs: Path) -> dict[str, int]:
+def _analyze_logs(logs: Path) -> dict:
+    """Analyze rotated logs once and latest.log incrementally, persisting per-file summaries."""
+    logs_resolved = logs.resolve()
+    key = str(logs_resolved)
+    cache_file = _cache_file_for(logs_resolved)
     try:
-        files = [p for p in logs.iterdir() if p.name == "latest.log" or _ROTATED_LOG.match(p.name)]
+        all_files = [p for p in logs_resolved.iterdir() if p.name == "latest.log" or _ROTATED_LOG.match(p.name)]
     except OSError:
-        return {}
-    totals: dict[str, int] = {}
+        return {"totals": {}, "causes": {}, "latest_names": {}, "aliases": {}}
+
+    rotated = sorted((p for p in all_files if p.name != "latest.log"), key=_rotated_sort_key)
+    ordered = rotated + [p for p in all_files if p.name == "latest.log"]
+    alive = {p.name for p in ordered}
+
     with _cache_lock:
-        alive = {str(p) for p in files}
-        for old in [key for key in _cache if key not in alive]:
-            _cache.pop(old, None)
-        for path in files:
-            key = str(path)
+        state = _mem_cache.get(key)
+        if state is None:
+            state = _load_disk_state(cache_file)
+            _mem_cache[key] = state
+        files_state: dict[str, dict] = state["files"]
+        dirty = False
+
+        for stale in [name for name in files_state if name not in alive]:
+            files_state.pop(stale, None)
+            dirty = True
+
+        ordered_entries: list[dict] = []
+        for path in ordered:
             try:
                 st = path.stat()
             except OSError:
                 continue
-            entry = _scan_latest(path, st, _cache.get(key)) if path.name == "latest.log" \
-                else _scan_rotated(path, st, _cache.get(key))
-            _cache[key] = entry
-            for name, count in entry["counts"].items():
-                totals[name] = totals.get(name, 0) + count
-    return totals
+            prev = files_state.get(path.name)
+            try:
+                if path.name == "latest.log":
+                    entry, changed = _parse_latest(path, st, prev)
+                else:
+                    entry, changed = _parse_rotated(path, st, prev)
+            except OSError:
+                continue
+            files_state[path.name] = entry
+            if changed:
+                dirty = True
+            ordered_entries.append(entry)
+
+        if dirty:
+            _save_disk_state(cache_file, state)
+
+        totals: dict[str, int] = {}
+        causes: dict[str, dict[str, int]] = {}
+        latest_names: dict[str, str] = {}
+        aliases: dict[str, set[str]] = {}
+        for entry in ordered_entries:
+            for pname, cnt in (entry.get("totals") or {}).items():
+                totals[pname] = totals.get(pname, 0) + int(cnt)
+            for pname, cmap in (entry.get("causes") or {}).items():
+                bucket = causes.setdefault(pname, {})
+                for cause_id, cnt in cmap.items():
+                    bucket[cause_id] = bucket.get(cause_id, 0) + int(cnt)
+            for uid, pair in (entry.get("uuids") or {}).items():
+                if not (isinstance(pair, list) and len(pair) == 2):
+                    continue
+                latest_name, lower_list = pair
+                if isinstance(latest_name, str) and latest_name:
+                    latest_names[uid] = latest_name
+                aset = aliases.setdefault(uid, set())
+                for lower_name in lower_list or ():
+                    if isinstance(lower_name, str) and lower_name:
+                        aset.add(lower_name)
+
+        return {"totals": totals, "causes": causes, "latest_names": latest_names, "aliases": aliases}
+
+
+def _current_owners(log_data: dict, known: dict[str, dict]) -> dict[str, str]:
+    owners: dict[str, str] = {latest.lower(): uid for uid, latest in log_data["latest_names"].items()}
+    for entry in known.values():
+        uid = _norm_uuid(entry.get("uuid"))
+        ename = entry.get("name")
+        if uid and isinstance(ename, str) and ename.strip():
+            owners[ename.strip().lower()] = uid
+    return owners
 
 
 def death_counts(inst: "ServerInstance", known: dict[str, dict], online: Iterable[str]) -> dict[str, int]:
     """Deaths per lowercase player key, counted from the logs available on disk."""
-    totals = _log_deaths(Path(inst.dir) / "logs")
-    counts = {key: totals.get(str(entry.get("name") or key).lower(), 0) for key, entry in known.items()}
+    log_data = _analyze_logs(Path(inst.dir) / "logs")
+    totals = log_data["totals"]
+    aliases_by_uid = log_data["aliases"]
+    owners = _current_owners(log_data, known)
+    counts: dict[str, int] = {}
+    for key, entry in known.items():
+        uid = _norm_uuid(entry.get("uuid"))
+        nick = str(entry.get("name") or key).lower()
+        nicks = {nick}
+        if uid:
+            for alias in aliases_by_uid.get(uid, set()):
+                if owners.get(alias) in (None, uid):
+                    nicks.add(alias)
+        counts[key] = sum(totals.get(n, 0) for n in nicks)
     for name in online:
         key = name.lower()
         counts.setdefault(key, totals.get(key, 0))
@@ -260,35 +516,11 @@ def _list_names(path: Path) -> list[dict]:
 
 
 def _log_names(inst: "ServerInstance", wanted: set[str]) -> dict[str, str]:
-    """Names of players who fell out of usercache, recovered from the server logs."""
-    logs = Path(inst.dir) / "logs"
-    if not wanted or not logs.is_dir():
+    """Names of players who fell out of usercache, recovered from the cached log analysis."""
+    if not wanted:
         return {}
-    files: list[Path] = []
-    latest = logs / "latest.log"
-    if latest.is_file():
-        files.append(latest)
-    try:
-        files += sorted((p for p in logs.iterdir() if _ROTATED_LOG.match(p.name)), reverse=True)
-    except OSError:
-        pass
-    found: dict[str, str] = {}
-    for path in files:
-        opener = gzip.open if path.name.lower().endswith(".gz") else open
-        try:
-            with opener(path, "rb") as fh:
-                for raw in fh:
-                    match = _LOG_UUID.search(raw.decode("utf-8", "replace"))
-                    if not match:
-                        continue
-                    canonical = _norm_uuid(match.group(2))
-                    if canonical and canonical in wanted:
-                        found[canonical] = match.group(1)
-        except OSError:
-            continue
-        if len(found) == len(wanted):
-            break
-    return found
+    latest_names = _analyze_logs(Path(inst.dir) / "logs")["latest_names"]
+    return {uid: name for uid, name in latest_names.items() if uid in wanted}
 
 
 def uuid_names(inst: "ServerInstance", wanted: set[str] | None = None) -> dict[str, str]:
@@ -352,7 +584,7 @@ TOP_LIMIT = 2000  # whole lists go to the page (it shows the top 8 and searches 
 
 def _top(category: dict[str, int], limit: int = TOP_LIMIT) -> list[dict]:
     items = sorted(((k, v) for k, v in category.items() if isinstance(v, (int, float)) and not isinstance(v, bool)),
-                   key=lambda kv: kv[1], reverse=True)
+                   key=lambda kv: (-kv[1], kv[0]))
     return [{"id": key, "count": value} for key, value in items[:limit] if value]
 
 
@@ -376,7 +608,12 @@ def filter_for_page(data: dict, tiles: dict[str, bool], sections: dict[str, bool
     return out
 
 
-def _normalize(stats: dict[str, dict[str, int]]) -> dict:
+def _normalize(
+    stats: dict[str, dict[str, int]],
+    *,
+    log_causes: dict[str, int] | None = None,
+    log_deaths: int = 0,
+) -> dict:
     custom = stats.get("minecraft:custom", {})
 
     def value(key: str) -> int:
@@ -390,11 +627,18 @@ def _normalize(stats: dict[str, dict[str, int]]) -> dict:
 
     mined = stats.get("minecraft:mined", {})
     crafted = stats.get("minecraft:crafted", {})
+    killed_by = {
+        k: v for k, v in (stats.get("minecraft:killed_by") or {}).items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+    if log_causes:
+        for cause_id, cnt in log_causes.items():
+            killed_by[cause_id] = killed_by.get(cause_id, 0) + cnt
     # time_since_death is a live counter in ticks that resets on every death (1 tick = 50 ms).
     return {
         "play_time_seconds": round(play_ticks / 20, 1),
         "play_time_hours": round(play_ticks / 72000, 2),
-        "deaths": value("minecraft:deaths"),
+        "deaths": max(value("minecraft:deaths"), int(log_deaths)),
         "mob_kills": value("minecraft:mob_kills"),
         "player_kills": value("minecraft:player_kills"),
         "jumps": value("minecraft:jump"),
@@ -405,7 +649,7 @@ def _normalize(stats: dict[str, dict[str, int]]) -> dict:
             "mined": _top(mined),
             "crafted": _top(crafted),
             "killed": _top(stats.get("minecraft:killed", {})),
-            "killed_by": _top(stats.get("minecraft:killed_by", {})),
+            "killed_by": _top(killed_by),
             "used": _top(stats.get("minecraft:used", {})),
             "broken": _top(stats.get("minecraft:broken", {})),
             "picked_up": _top(stats.get("minecraft:picked_up", {})),
@@ -415,27 +659,45 @@ def _normalize(stats: dict[str, dict[str, int]]) -> dict:
 
 
 def player_stats(inst: "ServerInstance", player_uuid: str) -> dict | None:
-    """Normalized statistics of one player, or None when the world has no file for them."""
+    """Normalized statistics of one player, or None when neither world files nor logs exist."""
     canonical = _norm_uuid(player_uuid)
     if not canonical:
         return None
     records = _raw_stats(inst, {canonical})
     record = records.get(canonical)
-    if not record:
-        return None
     known = inst.players_store.data.get("known", {})
+    log_data = _analyze_logs(Path(inst.dir) / "logs")
+
     name = uuid_names(inst, {canonical}).get(canonical)
     if not name:
         name = next((entry.get("name") for entry in known.values()
                      if _norm_uuid(entry.get("uuid")) == canonical), None)
     last_seen = next((entry.get("last_seen") for entry in known.values()
                       if _norm_uuid(entry.get("uuid")) == canonical and entry.get("last_seen")), None)
+
+    owners = _current_owners(log_data, known)
+    nicks: set[str] = set()
+    if name:
+        nicks.add(name.lower())
+    for alias in log_data["aliases"].get(canonical, set()):
+        if owners.get(alias) in (None, canonical):
+            nicks.add(alias)
+
+    log_deaths = sum(log_data["totals"].get(n, 0) for n in nicks)
+    log_causes: dict[str, int] = {}
+    for n in nicks:
+        for cause_id, cnt in (log_data["causes"].get(n) or {}).items():
+            log_causes[cause_id] = log_causes.get(cause_id, 0) + cnt
+
+    if not record and not log_deaths and not log_causes:
+        return None
+
     return {
         "uuid": canonical,
         "name": name,
-        "last_seen": last_seen or record.get("mtime"),
-        "data_version": record.get("data_version"),
-        **_normalize(record["stats"]),
+        "last_seen": last_seen or (record.get("mtime") if record else None),
+        "data_version": record.get("data_version") if record else None,
+        **_normalize(record["stats"] if record else {}, log_causes=log_causes, log_deaths=log_deaths),
     }
 
 
