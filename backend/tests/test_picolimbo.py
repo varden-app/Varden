@@ -204,14 +204,17 @@ def test_render_server_toml_valid_and_configures_void_lobby_and_newer_clients():
         assert cfg["bind"] == "127.0.0.1:25999"
         assert cfg["default_game_mode"] == "spectator"
         assert cfg["fetch_player_skins"] is False
-        assert cfg["connection"] == {"allow_unsupported_versions": True}
+        assert cfg["connection"] == {
+            "keep_alive_interval_seconds": 15,
+            "allow_unsupported_versions": True,
+        }
         assert cfg["world"] == {
             "dimension": "overworld",
             "spawn_position": [0.5, 320.0, 0.5],
             "spawn_rotation": [0.0, 0.0],
             "time": "midnight",
             "boundaries": {"enabled": True, "min_y_pos": 200, "teleport_message": ""},
-            "experimental": {"lock_time": True},
+            "experimental": {"schematic_file": "", "view_distance": 2, "lock_time": True},
         }
         assert cfg["fly"] == {"allow_flight": False, "flying": True, "flying_speed": 0.0}
         assert cfg["commands"] == {"spawn": "", "fly": "", "fly_speed": "", "transfer": ""}
@@ -258,6 +261,7 @@ def test_auth_lobby_ensure_writes_language_aware_server_toml(tmp_path, monkeypat
         await lobby_en._ensure()
         cfg_en = tomllib.loads((lobby_dir / "server.toml").read_text(encoding="utf-8"))
         assert "Login required" in cfg_en["welcome_message"]
+        assert cfg_en["connection"]["keep_alive_interval_seconds"] == 15
         assert cfg_en["connection"]["allow_unsupported_versions"] is True
 
         lobby_pl = auth_lobby.AuthLobby(manager=None)
@@ -265,5 +269,69 @@ def test_auth_lobby_ensure_writes_language_aware_server_toml(tmp_path, monkeypat
         cfg_pl = tomllib.loads((lobby_dir / "server.toml").read_text(encoding="utf-8"))
         assert "Wymagane logowanie" in cfg_pl["welcome_message"]
         assert session_file.is_file()
+
+    asyncio.run(scenario())
+
+
+def test_auth_lobby_start_handles_immediate_exit_and_cleared_proc_without_attribute_error(tmp_path, monkeypatch):
+    bin_file = tmp_path / "pico_limbo"
+    bin_file.write_text("elf-binary", encoding="utf-8")
+    monkeypatch.setattr(picolimbo, "LOCAL_OVERRIDE", str(bin_file))
+
+    lobby_dir = tmp_path / "auth-lobby"
+    session_file = tmp_path / "auth" / "sessions.db"
+    monkeypatch.setattr(auth_lobby, "AUTH_LOBBY_DIR", lobby_dir)
+    monkeypatch.setattr(auth_lobby, "SESSION_FILE", session_file)
+
+    class FakeStdout:
+        def __init__(self, lines):
+            self._lines = list(lines)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._lines:
+                raise StopAsyncIteration
+            return self._lines.pop(0)
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self.stdout = FakeStdout([b"ERROR Failed to load configuration: missing field\n"])
+
+        def terminate(self):
+            if self.returncode is None:
+                self.returncode = -15
+
+        async def wait(self):
+            return self.returncode
+
+    fake_proc = FakeProc()
+    lobby = auth_lobby.AuthLobby(manager=None)
+
+    async def fake_exec(*args, **kwargs):
+        return fake_proc
+
+    async def fake_open_connection(host, port):
+        fake_proc.returncode = 1
+        lobby.proc = None
+        raise ConnectionRefusedError
+
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+    monkeypatch.setattr(asyncio, "sleep", lambda _: orig_sleep(0))
+
+    async def scenario():
+        await lobby.start()
+        assert not lobby.running
+        assert lobby.proc is None
+        assert lobby._watch_task is None
+        assert lobby.error is not None
+        assert "PicoLimbo lobby zakończyło pracę przed rozpoczęciem nasłuchiwania" in lobby.error
+        assert "missing field" in lobby.error
+        assert "NoneType" not in lobby.error
+        await lobby.stop()
 
     asyncio.run(scenario())

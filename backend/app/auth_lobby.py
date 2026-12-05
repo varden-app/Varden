@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import json
 import logging
@@ -82,6 +83,7 @@ def render_server_toml(port: int, language: str = "pl") -> str:
         'fetch_player_skins = false\n'
         '\n'
         '[connection]\n'
+        'keep_alive_interval_seconds = 15\n'
         'allow_unsupported_versions = true\n'
         '\n'
         '[world]\n'
@@ -96,6 +98,8 @@ def render_server_toml(port: int, language: str = "pl") -> str:
         'teleport_message = ""\n'
         '\n'
         '[world.experimental]\n'
+        'schematic_file = ""\n'
+        'view_distance = 2\n'
         'lock_time = true\n'
         '\n'
         '[fly]\n'
@@ -175,6 +179,17 @@ class AuthLobby:
         SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
         SESSION_FILE.touch(exist_ok=True)
 
+    async def _exit_error(self, log_task: asyncio.Task | None, recent: deque[str]) -> str:
+        """Build a startup failure message including recent PicoLimbo output."""
+        if log_task is not None and not log_task.done():
+            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(log_task), 0.2)
+        base = "PicoLimbo lobby zakończyło pracę przed rozpoczęciem nasłuchiwania"
+        if not recent:
+            return base
+        detail = "\n".join(recent)[-1000:]
+        return f"{base}:\n{detail}"
+
     async def start(self) -> None:
         if self.running:
             return
@@ -183,44 +198,71 @@ class AuthLobby:
                 asyncio.to_thread(picolimbo.cleanup_legacy_data, self.dir),
                 name="picolimbo-cleanup",
             )
+        proc: asyncio.subprocess.Process | None = None
+        log_task: asyncio.Task | None = None
+        recent: deque[str] = deque(maxlen=12)
         try:
             await self._ensure()
-            self.proc = await asyncio.create_subprocess_exec(
+            if self._log_task is not None and not self._log_task.done():
+                self._log_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._log_task
+            proc = await asyncio.create_subprocess_exec(
                 str(self.binary),
                 cwd=str(self.dir), stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
             )
+            self.proc = proc
             self.error = None
             self.ready = False
-            if self._log_task is None or self._log_task.done():
-                self._log_task = asyncio.create_task(self._read_output(), name="picolimbo-auth-log")
-            if self._watch_task is None or self._watch_task.done():
-                self._watch_task = asyncio.create_task(self._watch(), name="auth-lobby-watch")
+            log_task = asyncio.create_task(self._read_output(proc, recent), name="picolimbo-auth-log")
+            self._log_task = log_task
             for _ in range(360):
-                if self.proc.returncode is not None:
-                    raise RuntimeError("PicoLimbo lobby zakończyło pracę przed rozpoczęciem nasłuchiwania")
+                if proc.returncode is not None:
+                    raise RuntimeError(await self._exit_error(log_task, recent))
+                if self.proc is not proc:
+                    return
                 try:
                     reader, writer = await asyncio.wait_for(
                         asyncio.open_connection("127.0.0.1", self.port), 0.25)
                     writer.close()
                     await writer.wait_closed()
+                    if self.proc is not proc:
+                        return
                     self.ready = True
                     break
                 except (OSError, asyncio.TimeoutError):
                     await asyncio.sleep(0.25)
             if not self.ready:
+                if proc.returncode is not None:
+                    raise RuntimeError(await self._exit_error(log_task, recent))
                 raise RuntimeError("PicoLimbo lobby nie zaczęło nasłuchiwać w ciągu 90 sekund")
+            if self._watch_task is None or self._watch_task.done():
+                self._watch_task = asyncio.create_task(self._watch(), name="auth-lobby-watch")
         except picolimbo.PicoLimboError as exc:
             self.error = str(exc)
             self.ready = False
-            self.proc = None
+            if self.proc is proc:
+                self.proc = None
             log.warning("Authentication lobby unavailable: %s", exc)
         except Exception as exc:  # noqa: BLE001
             self.error = str(exc)
             self.ready = False
             log.exception("Authentication lobby failed to start")
-            self.proc = None
+            if log_task is not None and self._log_task is log_task:
+                if not log_task.done():
+                    log_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await log_task
+                self._log_task = None
+            if proc is not None and self.proc is proc:
+                self.proc = None
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), 5)
 
     async def stop(self) -> None:
         if self._cleanup_task is not None:
@@ -269,14 +311,20 @@ class AuthLobby:
             await asyncio.sleep(5)
             await self.start()
 
-    async def _read_output(self) -> None:
-        proc = self.proc
-        if not proc or not proc.stdout:
+    async def _read_output(
+        self,
+        proc: asyncio.subprocess.Process | None = None,
+        recent: deque[str] | None = None,
+    ) -> None:
+        target = proc if proc is not None else self.proc
+        if not target or not target.stdout:
             return
         try:
-            async for raw in proc.stdout:
+            async for raw in target.stdout:
                 text = raw.decode("utf-8", "replace").strip()
                 if text:
+                    if recent is not None:
+                        recent.append(text)
                     log.info("[PicoLimbo] %s", text)
         except asyncio.CancelledError:
             raise
