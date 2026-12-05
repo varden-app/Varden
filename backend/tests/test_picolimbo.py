@@ -213,7 +213,7 @@ def test_render_server_toml_valid_and_configures_void_lobby_and_newer_clients():
             "spawn_position": [0.5, 320.0, 0.5],
             "spawn_rotation": [0.0, 0.0],
             "time": "midnight",
-            "boundaries": {"enabled": True, "min_y_pos": 200, "teleport_message": ""},
+            "boundaries": {"enabled": True, "min_y": 200, "teleport_message": ""},
             "experimental": {"schematic_file": "", "view_distance": 2, "lock_time": True},
         }
         assert cfg["fly"] == {"allow_flight": False, "flying": True, "flying_speed": 0.0}
@@ -298,7 +298,7 @@ def test_auth_lobby_start_handles_immediate_exit_and_cleared_proc_without_attrib
     class FakeProc:
         def __init__(self):
             self.returncode = None
-            self.stdout = FakeStdout([b"ERROR Failed to load configuration: missing field\n"])
+            self.stdout = FakeStdout([b"\x1b[31mERROR\x1b[0m Failed to load configuration: missing field\n"])
 
         def terminate(self):
             if self.returncode is None:
@@ -332,6 +332,8 @@ def test_auth_lobby_start_handles_immediate_exit_and_cleared_proc_without_attrib
         assert "PicoLimbo lobby zakończyło pracę przed rozpoczęciem nasłuchiwania" in lobby.error
         assert "missing field" in lobby.error
         assert "NoneType" not in lobby.error
+        assert "\x1b" not in lobby.error
+        assert "[31m" not in lobby.error
         await lobby.stop()
 
     asyncio.run(scenario())

@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING
 
 from . import picolimbo
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from .manager import Manager
 
 log = logging.getLogger("varden.auth_lobby")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 _LOBBY_TEXTS = {
     "pl": {
@@ -94,7 +96,7 @@ def render_server_toml(port: int, language: str = "pl") -> str:
         '\n'
         '[world.boundaries]\n'
         'enabled = true\n'
-        'min_y_pos = 200\n'
+        'min_y = 200\n'
         'teleport_message = ""\n'
         '\n'
         '[world.experimental]\n'
@@ -321,7 +323,7 @@ class AuthLobby:
             return
         try:
             async for raw in target.stdout:
-                text = raw.decode("utf-8", "replace").strip()
+                text = _ANSI_RE.sub("", raw.decode("utf-8", "replace")).strip()
                 if text:
                     if recent is not None:
                         recent.append(text)
