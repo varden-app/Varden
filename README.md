@@ -5,8 +5,8 @@
 <h1 align="center">Varden</h1>
 
 <p align="center">
-  <b>A modern, self-hosted panel for Minecraft servers – in a single Docker container.</b><br>
-  Java and Bedrock players, mods and plugins from Modrinth, live maps, backups and more – all behind one port.
+  <b>A modern, self-hosted panel for Minecraft servers in a single Docker container.</b><br>
+  For Java and Bedrock players. Mods and plugins from Modrinth, live maps, backups and more – all behind one port.
 </p>
 
 <p align="center">
