@@ -124,7 +124,7 @@ function onMessage(m) {
     case 'stats':
       live.stats.push(m.point)
       if (live.stats.length > 450) live.stats.shift()
-      if (live.summary) { live.summary.cpu = m.point.cpu; live.summary.mem = m.point.mem }
+      if (live.summary) { live.summary.cpu = m.point.cpu; live.summary.mem = m.point.mem; live.summary.heap = m.point.heap }
       break
     case 'players':
       if (live.summary) { live.summary.players = m.players; live.summary.players_online = m.count }

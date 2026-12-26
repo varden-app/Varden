@@ -568,13 +568,15 @@ class MinecraftProxy:
                 touch(player, auth_ip)
                 auth_name = player
 
-        if player and self._not_whitelisted(inst, player):
+        stranger = bool(player) and self._not_whitelisted(inst, player)
+        if stranger:
             inst.record_attempt(player, None, "proxy")
         if player and target is inst:
             inst.bind_voice(player, player_uuid if next_state in (2, 3) else None)
 
         if target is inst and inst.state != "online":
-            if next_state in (2, 3) and inst.request_start():
+            # Someone the server would turn away does not wake it up.
+            if next_state in (2, 3) and not stranger and inst.request_start():
                 mode = "waking"
             elif inst.state in ("starting", "installing"):
                 mode = "starting"
@@ -754,11 +756,11 @@ class MinecraftProxy:
 
     @staticmethod
     def _not_whitelisted(inst: "ServerInstance", player: str) -> bool:
-        """Record join attempts of players missing from the whitelist (when it is enabled)."""
+        """Would the whitelist (when it is enabled) turn this player away? Operators always get in."""
         from . import players as pl
         if inst.props().get("white-list", "false") != "true":
             return False
-        return not pl.contains(pl.read_list(inst.dir / "whitelist.json"), player)
+        return not any(pl.contains(pl.read_list(inst.dir / name), player) for name in ("whitelist.json", "ops.json"))
 
     def render(self, template: str, inst: "ServerInstance | None", hostname: str) -> str:
         if inst is None:

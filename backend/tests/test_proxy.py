@@ -140,6 +140,25 @@ def test_handshake_offline_waking_and_unknown_responses(tmp_path):
     assert "uruchamia" in json.loads(wake["json"])["text"]
 
 
+def test_only_players_let_in_by_the_whitelist_wake_the_server(tmp_path):
+    inst = _make_inst(tmp_path, state="offline")
+    inst.props = lambda: {"white-list": "true"}
+    (tmp_path / "whitelist.json").write_text('[{"uuid": "u1", "name": "Alex"}]', encoding="utf-8")
+    (tmp_path / "ops.json").write_text('[{"uuid": "u2", "name": "Boss", "level": 4}]', encoding="utf-8")
+    m = _make_manager([inst])
+
+    def join(player):
+        return json.loads(m.proxy.handle_mc_handshake({
+            "conn_id": 1, "peer_ip": "1.2.3.4", "protocol": 769,
+            "hostname": "survival.mc.example.com", "next_state": 2, "player": player,
+        })["json"])["text"]
+
+    assert "uruchamia" not in join("Stranger")
+    assert inst._started == [] and inst._attempts == [("Stranger", "proxy")]  # still listed in the panel
+    assert "uruchamia" in join("alex") and "uruchamia" in join("Boss")  # operators bypass the whitelist
+    assert inst._started == [1, 1] and len(inst._attempts) == 1
+
+
 def test_upstream_failed_releases_lobby_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(auth_sessions, "SESSION_FILE", tmp_path / "auth" / "sessions.db")
     monkeypatch.setattr(auth_sessions, "PENDING_FILE", tmp_path / "auth" / "pending.db")

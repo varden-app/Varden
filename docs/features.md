@@ -60,7 +60,7 @@ One place for everything that can be updated.
 ## Managing servers
 
 - **Live console** (WebSocket) with ANSI colours, command history, filtering and WARN/ERROR highlighting.
-- **Monitoring**: process CPU and RAM (15-minute charts), online players, host resources and the container memory limit.
+- **Monitoring**: CPU and memory (15-minute charts), online players, host resources and the container memory limit. Memory is what the server really uses – the heap left after the last garbage collection, read from the JVM's own GC log. The memory of the Java process is shown next to it: with the Aikar and ZGC presets Java reserves the whole limit right after the start, so that number alone is always "full". When the usage cannot be measured (launcher JARs that start a second Java), the panel shows the process memory.
 - **Lifecycle control**: start, graceful stop, restart and kill. Also autostart, crash auto-restart with backoff, start on join, a daily restart, and **auto-stop when nobody is online**.
 - **Point-and-click configuration**: a `server.properties` editor, RAM and JVM flags (Aikar / ZGC) with a live startup command preview.
 - **Resource limits** (*Settings → Java & startup*, also in the creation wizard). Both are off by default for new servers.
@@ -68,8 +68,8 @@ One place for everything that can be updated.
   - *Disk space limit* for the server folder (world, plugins, mods, logs; backups do not count). A server over its limit does not start. A running server that grows over it is warned and stopped after a minute with its world saved. Uploads, unpacking and installs from the panel are refused when they do not fit. The panel enforces it itself, because Docker has no per-folder quota without extra privileges.
 - **WYSIWYG MOTD editor**: bold, italic, underline, strikethrough, `§k`, the 16 Minecraft colours, special characters and undo/redo. It includes a server-list preview (with animated `§k`) and a raw `§` code mode.
 - **Custom offline/starting appearance**: set the MOTD, version label and kick messages for stopped, starting and waking servers, with `{name}`, `{motd}`, `{address}`, `{mc_version}` and `{join_hint}` placeholders.
-- **Players**: a whitelist that lists players who tried to join without being on it (add them in one click), OP with a permission level, kick, ban and pardon.
-- **File manager**: browse, edit text files, drag-and-drop upload, unzip, and **download every server file as one ZIP** (streamed, no temporary files).
+- **Players**: a whitelist that lists players who tried to join without being on it (add them in one click; they do not wake a stopped server), OP with a permission level, kick, ban and pardon.
+- **File manager**: browse, edit text files, drag-and-drop upload, move files and folders by dragging them onto a folder, `..` or the path at the top (ticked entries move together, nothing is ever overwritten), unzip, and **download every server file as one ZIP** (streamed, no temporary files).
 - **English and Polish UI**: switch the language in the sidebar or on the login screen.
 
 ![Server overview with CPU and memory charts and players online](screenshots/server-overview.webp)
@@ -158,6 +158,7 @@ Blocks are shown as shaded isometric 3D icons rendered from the actual JSON bloc
 Turn on a live world map for a server and it appears on its public page. Pick **squaremap** (light 2D), **Dynmap** (flat, optionally isometric) or **BlueMap** (3D, optionally flat only – the lighter default). Varden installs, updates and configures the chosen map; other maps it manages are disabled but kept on disk.
 
 - **No extra port**: squaremap's and Dynmap's web files are served by the panel. BlueMap's files and tiles are served from disk too, and only its live data comes from BlueMap's web server on `127.0.0.1`, proxied under `/map/<server id>/` (GET only, web chat off).
+- **Isolated from the panel**: map pages run in a browser sandbox with an origin of their own, so a script added by a plugin or an imported pack cannot act as a signed-in administrator. The price: a visitor's own view settings on the map last until the page is closed.
 - **Player positions** can be hidden.
 - **Rendering**: all three maps draw new and changed chunks by themselves. Terrain from before the map was enabled is drawn by a full render that runs only when you press **Render map** (BlueMap scans the world on its own). Enabling BlueMap accepts the Minecraft EULA for BlueMap's download of client resources from Mojang.
 - **Map preview 24/7** (on by default) keeps the map on the public page while the server is stopped. squaremap's web folder, Dynmap's web folder (Dynmap runs in its external-web-server mode, writing its state to JSON files the panel serves) and BlueMap's webroot with its pre-compressed tiles are served from disk, and the player list is empty until the server runs again.
@@ -180,7 +181,7 @@ Turn on a live world map for a server and it appears on its public page. Pick **
 
 ## Backups
 
-Consistent backups (`save-off` / `save-all flush`) with scheduling and per-destination retention. Store them on the panel disk, a **mounted folder** (NAS share, second disk), **S3-compatible storage** (AWS, Backblaze B2, Cloudflare R2, Wasabi, MinIO) or **WebDAV** (Nextcloud, ownCloud, Synology) – or on several at once. Download and restore work from any of them, and a failed restore is rolled back. Setup: [Backup destinations](installation.md#backup-destinations).
+Consistent backups (`save-off` / `save-all flush`) with scheduling and per-destination retention. Store them on the panel disk, a **mounted folder** (NAS share, second disk), **S3-compatible storage** (AWS, Backblaze B2, Cloudflare R2, Wasabi, MinIO) or **WebDAV** (Nextcloud, ownCloud, Synology) – or on several at once. Download and restore work from any of them, and a failed restore is rolled back. The server cannot be started while it is being restored, and a scheduled backup that failed is tried again after an hour. Setup: [Backup destinations](installation.md#backup-destinations).
 
 ![Backups stored on the panel disk and a NAS at once](screenshots/backups.webp)
 

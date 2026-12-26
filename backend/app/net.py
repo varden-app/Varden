@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
+import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -13,7 +16,54 @@ from .config import USER_AGENT
 
 ProgressCb = Callable[[int, Optional[int]], Awaitable[None] | None]
 
+log = logging.getLogger("varden.net")
+
 _client: httpx.AsyncClient | None = None
+
+
+def clean_no_proxy(value: str) -> str:
+    """NO_PROXY without the entries httpx cannot parse: one of them makes every client fail to start.
+
+    ``[::1]`` and ``[::1]:443`` become ``::1``; IPv6 networks and malformed names are dropped."""
+    kept = []
+    for entry in (e.strip() for e in value.split(",")):
+        if m := re.fullmatch(r"\[([^\]]+)\](?::\d+)?", entry):
+            entry = m.group(1)
+        if not entry:
+            continue
+        try:
+            ipaddress.ip_address(entry)
+        except ValueError:
+            try:
+                pattern = entry if "://" in entry else f"all://*{entry}"
+                httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+                             mounts={pattern: None}).close()
+            except (httpx.InvalidURL, ValueError) as exc:
+                log.warning("NO_PROXY: ignoring the entry %r (%s)", entry, exc)
+                continue
+        kept.append(entry)
+    return ",".join(kept)
+
+
+for _key in ("NO_PROXY", "no_proxy"):  # before the first client is created
+    if os.environ.get(_key):
+        os.environ[_key] = clean_no_proxy(os.environ[_key])
+
+
+def explain(exc: Exception) -> tuple[int, str]:
+    """HTTP status and a message for the user when another service fails."""
+    if not isinstance(exc, httpx.HTTPError):  # DownloadError
+        return 503, str(exc)
+    try:
+        host = exc.request.url.host
+    except RuntimeError:  # the request was never built
+        host = "?"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in (400, 404, 410):
+            return 400, f"Serwis {host} nie zna tej wersji lub projektu (kod {code})"
+        return 503, f"Serwis {host} odpowiedział błędem {code} – spróbuj ponownie później"
+    return 503, f"Nie udało się połączyć z {host}: {str(exc) or type(exc).__name__}"
 
 
 def client() -> httpx.AsyncClient:

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import lzma
 import os
 import shutil
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,29 +23,47 @@ if TYPE_CHECKING:
 
 SKIP_SUFFIXES = (".part", ".lock")
 STORED_EXT = (".jar", ".zip", ".gz", ".png", ".jpg", ".mrpack", ".xz", ".7z")
+# What zipfile raises for a damaged, encrypted (RuntimeError) or unsupported (NotImplementedError) entry.
+UNREADABLE = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, RuntimeError)
+
+
+class BackupError(RuntimeError):
+    """A backup operation that cannot be done now; the message is meant for the user."""
 
 
 def zip_dir(src: Path, dest: Path, progress=None) -> int:
-    files = [p for p in src.rglob("*") if p.is_file() and not p.name.endswith(SKIP_SUFFIXES)]
-    total = sum(p.stat().st_size for p in files) or 1
+    files, total = [], 0
+    for p in src.rglob("*"):
+        try:
+            if p.name.endswith(SKIP_SUFFIXES) or not p.is_file():
+                continue
+            size = p.stat().st_size
+        except OSError:  # a running server deletes files all the time
+            continue
+        files.append((p, size))
+        total += size
     done = 0
     part = dest.with_name(dest.name + ".part")
-    with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5, allowZip64=True) as zf:
-        for p in files:
+    # strict_timestamps=False: ZIP knows no dates before 1980 (common in files copied from archives) –
+    # they are stored as 1980 instead of failing the whole backup.
+    with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5, allowZip64=True,
+                         strict_timestamps=False) as zf:
+        for p, size in files:
             rel = p.relative_to(src).as_posix()
             try:
                 comp = zipfile.ZIP_STORED if p.suffix.lower() in STORED_EXT else zipfile.ZIP_DEFLATED
                 zf.write(p, rel, compress_type=comp)
             except (FileNotFoundError, PermissionError):
                 continue  # file vanished/locked while archiving
-            done += p.stat().st_size if p.exists() else 0
+            done += size
             if progress:
-                progress(done / total)
+                progress(min(1.0, done / (total or 1)))
     os.replace(part, dest)
     return dest.stat().st_size
 
 
 def safe_extract(zf: zipfile.ZipFile, dest: Path, strip_prefix: str = "") -> None:
+    """Unpack into `dest`; raises ValueError for entries that point outside it or cannot be read."""
     root = dest.resolve()
     for info in zf.infolist():
         name = info.filename
@@ -51,16 +71,20 @@ def safe_extract(zf: zipfile.ZipFile, dest: Path, strip_prefix: str = "") -> Non
             if not name.startswith(strip_prefix):
                 continue
             name = name[len(strip_prefix):]
-        if not name or name.endswith("/"):
-            if name:
-                (root / name).mkdir(parents=True, exist_ok=True)
+        if not name:
             continue
         target = (root / name).resolve()
         if not target.is_relative_to(root):
             raise ValueError(f"Niebezpieczna ścieżka w archiwum: {info.filename}")
+        if name.endswith("/"):
+            target.mkdir(parents=True, exist_ok=True)
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info) as src, open(target, "wb") as out:
-            shutil.copyfileobj(src, out, 1024 * 1024)
+        try:
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+        except UNREADABLE as exc:
+            raise ValueError(f"Nie można odczytać pliku z archiwum (uszkodzony lub zaszyfrowany): {info.filename}") from exc
 
 
 LOCAL = BackupDestination(id="local", name="Dysk panelu", type="local")
@@ -70,6 +94,7 @@ class BackupManager:
     def __init__(self, manager: "Manager"):
         self.m = manager
         self._busy: set[str] = set()
+        self._restoring: set[str] = set()
         self._meta: dict[tuple, dict] = {}          # (dest, key) -> sidecar json (immutable once written)
         self._list_cache: dict[tuple, tuple[float, list]] = {}
 
@@ -93,6 +118,10 @@ class BackupManager:
 
     def busy(self, sid: str) -> bool:
         return sid in self._busy
+
+    def restoring(self, sid: str) -> bool:
+        """The server folder is being replaced – nothing may start in it."""
+        return sid in self._restoring
 
     def invalidate(self, sid: str) -> None:
         for k in [k for k in self._list_cache if k[1] == sid]:
@@ -152,7 +181,7 @@ class BackupManager:
                      targets: list[str] | None = None) -> dict:
         sid = inst.cfg.id
         if sid in self._busy:
-            raise RuntimeError("Kopia zapasowa jest już w trakcie tworzenia")
+            raise BackupError("Kopia zapasowa jest już w trakcie tworzenia")
         self._busy.add(sid)
         ids = self.targets_for(inst, targets)
         was_online = inst.state == "online"
@@ -209,9 +238,10 @@ class BackupManager:
                     failed[did] = str(exc)
                     inst.panel_log(f"BŁĄD wysyłania kopii do „{dest.name}”: {exc}")
             if not uploaded:
-                raise RuntimeError("Nie udało się zapisać kopii w żadnym miejscu")
+                raise BackupError("Nie udało się zapisać kopii w żadnym miejscu")
             inst.cfg.last_backup_at = time.time()
-            self.m.save_server(inst.cfg)
+            if self.m.instances.get(sid) is inst:  # saving a deleted server would bring it back
+                self.m.save_server(inst.cfg)
             inst.panel_log(f"Kopia {bid} gotowa ({size / 1048576:.1f} MB, {time.time() - started:.0f} s).")
             if auto:
                 for did in uploaded:
@@ -278,12 +308,14 @@ class BackupManager:
         sid = inst.cfg.id
         dest = await self.locate(sid, bid, did)
         if sid in self._busy:
-            raise RuntimeError("Trwa inna operacja na kopiach")
+            raise BackupError("Trwa inna operacja na kopiach")
+        if inst.state == "installing":
+            raise BackupError("Trwa instalacja serwera – poczekaj, aż się zakończy")
         self._busy.add(sid)
+        self._restoring.add(sid)  # from here on every start is refused
         tmp_zip: Path | None = None
         try:
-            if inst.running:
-                await inst.stop()
+            await inst.stop()  # also when it only looks stopped: waits for a start that is already under way
             store = st.build(dest)
             archive = store.local_path(f"{sid}/{bid}.zip")
             if archive is None:
@@ -298,8 +330,11 @@ class BackupManager:
 
             def work() -> None:
                 staging.mkdir(parents=True)
-                with zipfile.ZipFile(archive) as zf:
-                    safe_extract(zf, staging)
+                try:
+                    with zipfile.ZipFile(archive) as zf:
+                        safe_extract(zf, staging)
+                except (ValueError, zipfile.BadZipFile) as exc:
+                    raise BackupError(f"Kopia jest uszkodzona, pliki serwera zostały bez zmian: {exc}") from exc
                 if inst.dir.exists():
                     shutil.move(str(inst.dir), str(old))
                 shutil.move(str(staging), str(inst.dir))
@@ -321,6 +356,7 @@ class BackupManager:
             if tmp_zip:
                 tmp_zip.unlink(missing_ok=True)
             inst.set_job(None)
+            self._restoring.discard(sid)
             self._busy.discard(sid)
 
 

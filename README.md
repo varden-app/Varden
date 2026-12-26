@@ -50,7 +50,7 @@
 - Start on join and auto-stop when nobody is online
 - `server.properties` editor, RAM and JVM flags (Aikar / ZGC), WYSIWYG MOTD editor with a server-list preview
 - Optional per-server CPU limit and disk space limit – both off by default
-- File manager with upload, editing, unzip and download of the whole server as one ZIP
+- File manager with upload, editing, moving by drag and drop, unzip and download of the whole server as one ZIP
 - Whitelist (with "who tried to join"), OPs, kicks and bans
 
 **Mods, plugins and content**

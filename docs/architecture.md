@@ -44,7 +44,8 @@
 | `lod.py`, `skins.py`, `chunky.py` | Distant Horizons / LOD Server Support, SkinsRestorer, Chunky pre-generation |
 | `playerstats.py`, `blockrender.py`, `itemicons.py` | Player statistics and 3D block / item icons for the public page |
 | `backups.py`, `storage.py` | Consistent ZIP backups; storage backends (disk, folder, S3, WebDAV) |
-| `players.py`, `files.py` | whitelist/ops/bans; safe paths and streamed ZIP downloads |
+| `heap.py` | Memory a server really uses, read from the GC log the JVM writes to `tmp/gc/<id>.log` |
+| `players.py`, `files.py` | whitelist/ops/bans; safe paths, moving entries and streamed ZIP downloads |
 | `auth.py`, `reset_password.py` | scrypt passwords, HMAC-signed sessions, login rate limiting; terminal password reset |
 
 ## Frontend
@@ -95,6 +96,8 @@ docker build -t varden:dev .
 - The panel runs servers as an unprivileged user (`PUID`/`PGID`), never as root.
 - There is no default administrator account: the first person to open a fresh panel creates it in the setup wizard, so finish the wizard right after starting the container.
 - State-changing requests require an `X-Requested-With` header (CSRF protection), and the WebSocket checks `Origin`.
+- They also need a valid session before their body is read, so nobody can fill the disk with anonymous uploads. The few public ones (login, first setup, starting a server from its public page) accept at most 16 KB. A new public write endpoint has to be added to `_PUBLIC_WRITE_RE` in `main.py`.
+- Everything under `/map/` is sent with a `Content-Security-Policy: sandbox` header: map pages come from plugins and imported packs, so they get an origin of their own and cannot use the panel's session.
 - Logins are limited to 8 attempts per IP and 20 per account every 5 minutes, counted before the password is checked. Unknown usernames take as long as known ones, and an open console closes when its session is no longer valid (password change, deleted account).
 - Logging out revokes that session cookie on the server, and cookies are tied to the account they were issued for (a deleted and re-created user does not inherit old sessions).
 - Game servers listen on `127.0.0.1` only. Players always come in through the Varden proxy, which refuses logins whose player name it cannot read instead of passing them through.

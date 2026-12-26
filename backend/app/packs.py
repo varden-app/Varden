@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal
 
+from .backups import UNREADABLE
 from .config import PANEL_DIR, SERVERS_DIR, TMP_DIR, VERSION
 from .models import ServerConfig
 
@@ -376,7 +377,9 @@ def validate(path: Path) -> dict:
             if total > MAX_UNCOMPRESSED:
                 raise PackError("Paczka jest zbyt duża")
             return _read_manifest(zf)
-    except zipfile.BadZipFile as exc:
+    except PackError:
+        raise
+    except UNREADABLE as exc:
         raise PackError("Plik nie jest poprawnym archiwum .vardenpack") from exc
 
 
@@ -439,8 +442,6 @@ def import_pack(path: Path, manager: "Manager", name: str | None = None,
                 (PANEL_DIR / "players").mkdir(parents=True, exist_ok=True)
                 with zf.open(panel_players) as src, open(PANEL_DIR / "players" / f"{new_id}.json", "wb") as dst:
                     shutil.copyfileobj(src, dst)
-            if manager.bedrock:
-                manager.bedrock.request_apply()
             return inst
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)

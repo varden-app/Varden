@@ -1,8 +1,11 @@
 """File manager helpers: safe path resolution and streaming ZIP archives."""
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import queue
+import shutil
 import threading
 import zipfile
 from pathlib import Path
@@ -87,6 +90,66 @@ def resolve(root: Path, rel: str | None) -> Path:
     if not p.is_relative_to(root):
         raise HTTPException(400, "Ścieżka poza katalogiem serwera")
     return p
+
+
+def entry(root: Path, rel: str | None) -> Path:
+    """Path of a directory entry itself: unlike resolve(), a symlink is not replaced by its target."""
+    rel = (rel or "").replace("\\", "/").strip("/")
+    parent, _, name = rel.rpartition("/")
+    if name in ("", ".", ".."):
+        return resolve(root, rel)
+    p = resolve(root, parent) / name
+    if not p.is_relative_to(root.resolve()):
+        raise HTTPException(400, "Ścieżka poza katalogiem serwera")
+    return p
+
+
+def check_movable(root: Path, src: Path, dst: Path) -> None:
+    """Refuse moves the filesystem cannot do: the server folder itself, or a folder into its own inside."""
+    if src == root.resolve():
+        raise HTTPException(400, "Nie można przenieść katalogu głównego")
+    if not os.path.lexists(src):
+        raise HTTPException(404, "Plik nie istnieje")
+    if src.is_dir() and not src.is_symlink() and dst.is_relative_to(src):
+        raise HTTPException(400, "Nie można przenieść folderu do niego samego")
+
+
+def _rename(src: Path, dst: Path) -> None:
+    try:
+        os.rename(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.move(src, dst)  # another volume mounted inside the server folder: copy, then delete
+
+
+def move(root: Path, paths: list[str], dest: str) -> list[str]:
+    """Move entries into the existing folder `dest` – all of them or, when something is in the way, none."""
+    root = root.resolve()
+    target = resolve(root, dest)
+    if not target.is_dir():
+        raise HTTPException(404, "Folder nie istnieje")
+    plan: dict[Path, Path] = {}  # new path -> current path
+    for rel in paths:
+        src = entry(root, rel)
+        check_movable(root, src, target)
+        dst = target / src.name
+        if dst == src or plan.get(dst) == src:  # already there, or listed twice
+            continue
+        if dst in plan or os.path.lexists(dst):  # never overwrite
+            raise HTTPException(409, f"W folderze docelowym istnieje już „{src.name}”")
+        plan[dst] = src
+    done: list[tuple[Path, Path]] = []
+    for dst, src in plan.items():
+        try:
+            _rename(src, dst)
+        except OSError as exc:
+            for old, new in reversed(done):
+                with contextlib.suppress(OSError):
+                    _rename(new, old)
+            raise HTTPException(409, f"Nie udało się przenieść „{src.name}”: {exc.strerror or exc}") from exc
+        done.append((src, dst))
+    return [dst.relative_to(root).as_posix() for dst in plan]
 
 
 def rel_of(root: Path, p: Path) -> str:
@@ -232,7 +295,8 @@ def stream_zip(paths: list[Path], root: Path) -> Iterator[bytes]:
 
     def worker() -> None:
         try:
-            with zipfile.ZipFile(_QueueWriter(q, cancelled), "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zf:
+            with zipfile.ZipFile(_QueueWriter(q, cancelled), "w", zipfile.ZIP_DEFLATED, compresslevel=5,
+                                 strict_timestamps=False) as zf:  # files dated before 1980
                 for fp, rel in _iter_files(paths, root):
                     try:
                         comp = zipfile.ZIP_STORED if fp.suffix.lower() in STORED_EXT else zipfile.ZIP_DEFLATED

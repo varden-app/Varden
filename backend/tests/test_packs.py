@@ -150,3 +150,48 @@ def test_export_manager_cancel_and_close_cleanup(tmp_path):
         assert not path2.exists()
 
     asyncio.run(scenario())
+
+
+def test_import_finishes_on_the_event_loop(tmp_path, monkeypatch):
+    """Applying the Bedrock setup needs the event loop; from the import thread it failed after the server was created."""
+    from app import api
+
+    (tmp_path / "tmp").mkdir()
+    archive = packs.create(_make_inst(tmp_path))
+    applied, saved = [], []
+
+    def request_apply():
+        applied.append(asyncio.get_running_loop())  # raises outside the event loop
+
+    created = SimpleNamespace(summary=lambda: {"id": "new"})
+
+    def import_pack(path, manager, name, subdomain):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()  # a worker thread: the panel stays responsive
+        saved.append((packs.validate(path)["format"], name, subdomain))
+        return created
+
+    monkeypatch.setattr(api, "TMP_DIR", tmp_path / "tmp")
+    monkeypatch.setattr(packs, "import_pack", import_pack)
+    monkeypatch.setattr(api, "manager", SimpleNamespace(bedrock=SimpleNamespace(request_apply=request_apply)), raising=False)
+
+    async def scenario():
+        from fastapi import UploadFile
+        with archive.open("rb") as fh:
+            return await api.import_server(file=UploadFile(fh, filename="s.vardenpack"), name="", subdomain="", _="admin")
+
+    assert asyncio.run(scenario()) == {"id": "new"}
+    assert len(applied) == 1 and saved == [(packs.FORMAT, None, None)]
+
+
+def test_real_import_does_not_touch_bedrock_from_its_thread():
+    import inspect
+    assert "request_apply" not in inspect.getsource(packs.import_pack)
+
+
+def test_damaged_pack_gives_a_message(tmp_path):
+    (tmp_path / "tmp").mkdir()
+    archive = packs.create(_make_inst(tmp_path))
+    archive.write_bytes(archive.read_bytes()[:-40])
+    with pytest.raises(packs.PackError, match="poprawnym archiwum"):
+        packs.validate(archive)

@@ -290,6 +290,8 @@ async def server_updates(inst: "ServerInstance", refresh: bool = False) -> dict:
 
 async def apply(inst: "ServerInstance", ids: Optional[list[str]] = None, api_key: str = "") -> dict:
     """Install the newest version for the chosen items (all available updates when ``ids`` is None)."""
+    if getattr(inst, "restoring", False):
+        raise ValueError("Trwa przywracanie kopii zapasowej – poczekaj, aż się zakończy")
     state = await server_updates(inst)
     wanted = [i for i in state["items"] if i["update_available"] and (ids is None or i["id"] in ids)]
     engine = next((i for i in wanted if i["kind"] == "engine"), None)

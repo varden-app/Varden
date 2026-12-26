@@ -30,7 +30,7 @@ from . import bedrock_compat, datapacks as dpacks, packs, worldgen
 from . import auth, auth_sessions, content, files, java as javamod, modpacks, players as pl, providers, resourcepacks as rpacks, voice
 from . import chunky, cpulimit, disklimit, itemicons, lod, playerstats, skins, squaremap, updates, webmap
 from .models import ChunkySettings
-from .backups import safe_extract
+from .backups import BackupError, safe_extract
 from .config import BEDROCK_PORT, DATA_DIR, PANEL_PORT, PROXY_PORT, SECURE_COOKIES, TMP_DIR, VERSION, CURSEFORGE_API_KEY_ENV
 from .manager import Manager, ServerError, ServerInstance
 from .models import CHAT_HISTORY_CHOICES, BackupSchedule, HOSTNAME_RE, JavaConfig, ModpackInfo, PanelSettings, PublicPageSettings, SERVER_TEXTS_EN, ServerConfig, ServerType, SERVER_TYPES, WebMapSettings
@@ -62,12 +62,19 @@ def run_errors(fn):
         try:
             return await fn(*a, **kw)
         except (ServerError, modpacks.ModpackError, packs.PackError, worldgen.WorldgenError, disklimit.DiskLimitError,
-                ValueError) as exc:
+                BackupError, storage_mod.StorageError, ValueError) as exc:
             raise HTTPException(400, str(exc))
         except ValidationError as exc:
             raise HTTPException(422, "; ".join(e["msg"] for e in exc.errors()))
 
     return wrapper
+
+
+def attachment(name: str) -> dict[str, str]:
+    """Header of a streamed download. HTTP headers are Latin-1, so any other name goes in the RFC 5987 form."""
+    quoted = quote(name)
+    value = f'filename="{name}"' if quoted == name else f"filename*=utf-8''{quoted}"
+    return {"Content-Disposition": f"attachment; {value}"}
 
 
 def slugify(text: str) -> str:
@@ -764,7 +771,7 @@ async def download_export(sid: str, job_id: str, _: str = Depends(auth.require_u
         stream,
         media_type="application/octet-stream",
         headers={
-            "Content-Disposition": f'attachment; filename="{job.filename}"',
+            **attachment(job.filename),
             "Content-Length": str(job.archive_size),
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
@@ -797,6 +804,8 @@ async def import_server(
         await asyncio.to_thread(packs.validate, dest)
         inst = await asyncio.to_thread(packs.import_pack, dest, manager, name.strip() or None,
                                        subdomain.strip() or None)
+        if manager.bedrock:  # here and not in import_pack: it needs the event loop, not a worker thread
+            manager.bedrock.request_apply()
         return inst.summary()
     finally:
         dest.unlink(missing_ok=True)
@@ -1336,8 +1345,7 @@ async def backups_download(sid: str, bid: str, location: Optional[str] = None, _
     local = store.local_path(key)
     if local:
         return FileResponse(local, filename=name, media_type="application/zip")
-    return StreamingResponse(store.stream(key), media_type="application/zip",
-                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    return StreamingResponse(store.stream(key), media_type="application/zip", headers=attachment(name))
 
 
 @router.put("/servers/{sid}/backups/schedule")
@@ -1415,7 +1423,7 @@ async def destinations_test(body: DestinationBody, id: Optional[str] = None, _: 
         started = time.time()
         await storage_mod.build(dest).test()
         return {"ok": True, "ms": int((time.time() - started) * 1000)}
-    except (storage_mod.StorageError, ValueError, ValidationError) as exc:
+    except (storage_mod.StorageError, ValueError, ValidationError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -1575,10 +1583,26 @@ async def files_rename(sid: str, body: RenameBody, _: str = Depends(auth.require
         raise HTTPException(404, "Plik nie istnieje")
     if dst.exists():
         raise HTTPException(409, "Plik o tej nazwie już istnieje")
+    files.check_movable(inst.dir, src, dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     src.rename(dst)
     files.invalidate(inst.dir)
     return {"ok": True}
+
+
+class MoveBody(BaseModel):
+    paths: list[str] = Field(min_length=1)
+    dest: str = ""  # an existing folder, "" = the server folder
+
+
+@router.post("/servers/{sid}/files/move")
+async def files_move(sid: str, body: MoveBody, _: str = Depends(auth.require_user)):
+    inst = inst_or_404(sid)
+    try:
+        moved = await asyncio.to_thread(files.move, inst.dir, body.paths, body.dest)
+    finally:
+        files.invalidate(inst.dir)
+    return {"ok": True, "moved": moved}
 
 
 class PathsBody(BaseModel):
@@ -1616,6 +1640,8 @@ async def files_extract(sid: str, body: PathBody, _: str = Depends(auth.require_
 
     try:
         await asyncio.to_thread(work)
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(400, f"Archiwum ZIP jest uszkodzone: {exc}")
     except (ValueError, disklimit.DiskLimitError) as exc:
         raise HTTPException(400, str(exc))
     files.invalidate(inst.dir)
@@ -1631,8 +1657,7 @@ async def files_download(sid: str, path: str, _: str = Depends(auth.require_user
         return FileResponse(p, filename=p.name)
     if p.is_dir():
         name = f"{slugify(inst.cfg.name)}-{p.name or 'server'}.zip"
-        return StreamingResponse(files.stream_zip([p], p.parent), media_type="application/zip",
-                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
+        return StreamingResponse(files.stream_zip([p], p.parent), media_type="application/zip", headers=attachment(name))
     raise HTTPException(404, "Plik nie istnieje")
 
 
@@ -1642,8 +1667,7 @@ async def files_archive(sid: str, _: str = Depends(auth.require_user)):
     inst = inst_or_404(sid)
     inst.dir.mkdir(parents=True, exist_ok=True)
     name = f"{slugify(inst.cfg.name)}-{time.strftime('%Y%m%d-%H%M')}.zip"
-    return StreamingResponse(files.stream_zip([inst.dir], inst.dir), media_type="application/zip",
-                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    return StreamingResponse(files.stream_zip([inst.dir], inst.dir), media_type="application/zip", headers=attachment(name))
 
 
 # ====================================================================== modpack browsing
@@ -2351,12 +2375,66 @@ _map_http_client: Any = None
 _map_http_loop: asyncio.AbstractEventLoop | None = None
 
 
+# Map pages are written by plugins, mods and imported packs, yet they share the panel's address. The
+# sandbox (without allow-same-origin) gives them an origin of their own, so their scripts cannot use the
+# session of a signed-in administrator. Their own requests become cross-origin, hence the CORS header –
+# the map is public anyway. main.py adds these to every /map/ response, errors included.
+MAP_HEADERS = {
+    "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-modals allow-downloads allow-pointer-lock "
+                               "allow-popups allow-popups-to-escape-sandbox",
+    "Access-Control-Allow-Origin": "*",
+}
+# Storage and cookies do not exist in a sandbox and throw when touched; the maps keep their view settings
+# there, so they get a replacement that lasts as long as the page.
+_MAP_SHIM = """<script>
+(function () {
+  function memory() {
+    var data = new Map();
+    return {
+      getItem: function (k) { k = String(k); return data.has(k) ? data.get(k) : null; },
+      setItem: function (k, v) { data.set(String(k), String(v)); },
+      removeItem: function (k) { data.delete(String(k)); },
+      clear: function () { data.clear(); },
+      key: function (i) { return Array.from(data.keys())[i] ?? null; },
+      get length() { return data.size; }
+    };
+  }
+  ["localStorage", "sessionStorage"].forEach(function (name) {
+    try { window[name].length; } catch (e) {
+      Object.defineProperty(window, name, { configurable: true, value: memory() });
+    }
+  });
+  try { document.cookie; } catch (e) {
+    Object.defineProperty(document, "cookie", { configurable: true, get: function () { return ""; }, set: function () {} });
+  }
+})();
+</script>"""
+_HTML_START_RE = re.compile(r"<head(?:\s[^>]*)?>|<!doctype[^>]*>", re.I)
+# Browsers keep assets/ for a year. Copies cached before the sandbox existed lack the CORS header and
+# would be refused, so pages ask for them under a new address.
+_HTML_ASSET_RE = re.compile(r"""((?:src|href)=(["'])(?:\./)?assets/[^"'?#]+)(?=\2)""", re.I)
+
+
+def _is_map_page(path: str) -> bool:
+    return not path or path.endswith(("/", ".html", ".htm"))
+
+
+def _map_page(html: str, headers: dict[str, str], script: str = "") -> Response:
+    """An HTML page of a web map, prepared to work inside the sandbox."""
+    html = _HTML_ASSET_RE.sub(r"\1?sandbox", html)
+    head = _MAP_SHIM + script
+    starts = list(_HTML_START_RE.finditer(html[:4096]))
+    at = next((m.end() for m in starts if m.group().lower().startswith("<head")), starts[0].end() if starts else 0)
+    return Response(content=html[:at] + head + html[at:], media_type="text/html; charset=utf-8", headers=headers)
+
+
 def _get_map_http_client():
     import httpx
     global _map_http_client, _map_http_loop
     loop = asyncio.get_running_loop()
     if _map_http_client is None or _map_http_client.is_closed or _map_http_loop is not loop:
         _map_http_client = httpx.AsyncClient(
+            trust_env=False,  # always loopback: never through an HTTP proxy set for downloads
             timeout=httpx.Timeout(30.0, read=30.0, connect=5.0),
             limits=httpx.Limits(max_connections=256, max_keepalive_connections=64, keepalive_expiry=30.0),
         )
@@ -2392,12 +2470,10 @@ def _serve_bluemap_disk(inst: ServerInstance, path: str, request: Request) -> Re
     target = (root / rel).resolve()
     if not target.is_relative_to(root):
         raise HTTPException(404)
-    if rel == "index.html" and target.is_file():
-        html = target.read_text(encoding="utf-8", errors="replace")
-        script = _bluemap_init_script(inst)
-        html = html.replace("</head>", f"{script}\n</head>", 1) if "</head>" in html else html + script
-        return Response(content=html, media_type="text/html; charset=utf-8",
-                        headers={"Cache-Control": "no-cache", "X-Frame-Options": "SAMEORIGIN"})
+    if _is_map_page(rel) and target.is_file():
+        return _map_page(target.read_text(encoding="utf-8", errors="replace"),
+                         {"Cache-Control": "no-cache", "X-Frame-Options": "SAMEORIGIN"},
+                         _bluemap_init_script(inst) if rel == "index.html" else "")
     if m := _BLUEMAP_TILE_RE.match(rel):
         lod, is_gz = m.group(1), bool(m.group(3))
         media_type = "application/octet-stream" if lod == "0" else "image/png"
@@ -2415,6 +2491,13 @@ def _serve_bluemap_disk(inst: ServerInstance, path: str, request: Request) -> Re
     ):
         return resp
     return None
+
+
+@public_router.options("/map/{sid}/{path:path}", include_in_schema=False)
+async def webmap_preflight(sid: str, path: str):
+    """Asked by the browser before a map script sends a request with its own headers (see MAP_HEADERS)."""
+    return Response(status_code=204, headers={"Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "*",
+                                              "Access-Control-Max-Age": "86400"})
 
 
 @public_router.get("/map/{sid}/{path:path}", include_in_schema=False)
@@ -2450,6 +2533,8 @@ async def webmap_public(sid: str, path: str, request: Request):
     else:
         # Tile changes and the JSON documents that describe them are polled live by the map.
         headers["Cache-Control"] = "no-cache"
+    if _is_map_page(rel):
+        return _map_page(target.read_text(encoding="utf-8", errors="replace"), headers)
     if not running and rel.endswith(".json"):
         empty = webmap.offline_players_json(rel, target.read_bytes())
         if empty is not None:
@@ -2483,8 +2568,9 @@ async def _proxy_map(inst: ServerInstance, port: int, path: str, request: Reques
         raise HTTPException(404)
     url = f"http://127.0.0.1:{port}/{path}"
     is_sse = path == "live/sse" or path.endswith("/live/sse")
-    fwd = {k: v for k, v in request.headers.items()
-           if k.lower() in ("accept", "accept-encoding", "if-none-match", "if-modified-since", "range")}
+    # A page is changed on the way (_map_page), so it is always fetched whole, never answered with 304.
+    passed = ("accept",) if _is_map_page(path) else ("accept", "accept-encoding", "if-none-match", "if-modified-since", "range")
+    fwd = {k: v for k, v in request.headers.items() if k.lower() in passed}
     client = _get_map_http_client()
     try:
         req = client.build_request(
@@ -2506,6 +2592,16 @@ async def _proxy_map(inst: ServerInstance, port: int, path: str, request: Reques
     else:
         headers["Cache-Control"] = upstream_cc
     headers["X-Frame-Options"] = "SAMEORIGIN"
+
+    if upstream.status_code == 200 and "text/html" in upstream.headers.get("content-type", ""):
+        try:
+            await upstream.aread()
+        except httpx.HTTPError:
+            return JSONResponse({"detail": "Mapa jeszcze się uruchamia – spróbuj za chwilę."}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        finally:
+            await upstream.aclose()
+        return _map_page(upstream.text, {k: v for k, v in headers.items() if k.lower() in ("cache-control", "x-frame-options")})
 
     async def close():
         await upstream.aclose()

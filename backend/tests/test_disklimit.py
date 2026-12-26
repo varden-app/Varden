@@ -110,6 +110,7 @@ def test_servers_without_limit_are_never_checked(tmp_path):
 def test_server_over_limit_does_not_start(tmp_path, monkeypatch):
     from app.manager import ServerInstance
     inst = object.__new__(ServerInstance)
+    inst.m = None
     inst.cfg = ServerConfig(id="s1", name="S", type="paper", mc_version="26.3", subdomain="s", internal_port=25600,
                             installed=True, java=JavaConfig(disk_limit_mb=256))
     inst.proc = None

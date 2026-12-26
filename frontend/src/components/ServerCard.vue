@@ -28,8 +28,8 @@
         <div class="num">{{ s.state === 'online' || s.state === 'starting' ? Math.round(s.cpu) + '%' : '–' }}</div>
       </div>
       <div class="grow">
-        <div class="row tiny"><span class="muted">RAM</span><span class="spacer" /><span class="num text-2">{{ s.mem ? formatBytes(s.mem) : '–' }} / {{ formatMB(s.max_ram_mb) }}</span></div>
-        <Meter :value="s.mem / (s.max_ram_mb * 1048576 * 1.15)" style="margin-top: 6px" />
+        <div class="row tiny"><span class="muted">RAM</span><span class="spacer" /><span class="num text-2">{{ usedMem(s) ? formatBytes(usedMem(s)) : '–' }} / {{ formatMB(s.max_ram_mb) }}</span></div>
+        <Meter :value="memShare(s)" style="margin-top: 6px" />
       </div>
     </div>
     <div class="foot" @click.stop>
@@ -46,7 +46,7 @@ import { Globe, Copy, Play, Square, TerminalSquare } from 'lucide-vue-next'
 import Meter from './Meter.vue'
 import StatusBadge from './StatusBadge.vue'
 import ServerAvatar from './ServerAvatar.vue'
-import { ENGINE_META, formatBytes, formatDuration, formatMB, mcToHtml, stateTone } from '../utils'
+import { ENGINE_META, formatBytes, formatDuration, formatMB, mcToHtml, memShare, stateTone, usedMem } from '../utils'
 defineProps({ s: Object, now: Number })
 defineEmits(['power', 'copy'])
 </script>

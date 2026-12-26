@@ -12,6 +12,11 @@ export function formatMB(mb) {
   return mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 ? 1 : 0)} GB` : `${mb} MB`
 }
 
+// Memory of a server or of one stats sample: what the server uses ("heap", 0 until Java reports it) or,
+// when that cannot be measured, what its whole process holds ("mem" – with Aikar's flags always the full limit).
+export const usedMem = (s) => s.heap ?? s.mem
+export const memShare = (s) => usedMem(s) / (s.max_ram_mb * 1048576 * (s.heap == null ? 1.15 : 1))
+
 export function formatDuration(sec) {
   if (sec == null) return '—'
   sec = Math.max(0, Math.floor(sec))

@@ -2,10 +2,10 @@
   <div class="col" style="gap: 12px">
     <div class="card toolbar">
       <nav class="crumbs">
-        <button class="crumb" @click="go('')"><HardDrive /> {{ $t('serwer') }}</button>
+        <button class="crumb" :class="{ into: into === '' }" v-on="dropInto('')" @click="go('')"><HardDrive /> {{ $t('serwer') }}</button>
         <template v-for="(c, i) in crumbs" :key="i">
           <ChevronRight class="sep" />
-          <button class="crumb" @click="go(crumbs.slice(0, i + 1).join('/'))">{{ c }}</button>
+          <button class="crumb" :class="{ into: into === crumbPath(i) }" v-on="dropInto(crumbPath(i))" @click="go(crumbPath(i))">{{ c }}</button>
         </template>
       </nav>
       <span class="spacer" />
@@ -31,8 +31,9 @@
           </tr>
         </thead>
         <tbody>
-          <tr v-if="path" class="clickable" @click="go(parent)"><td /><td colspan="4" class="muted"><CornerLeftUp class="fi" /> ..</td></tr>
-          <tr v-for="e in entries" :key="e.name" class="clickable" @click="openEntry(e)">
+          <tr v-if="path" class="clickable" :class="{ into: into === parent }" v-on="dropInto(parent)" @click="go(parent)"><td /><td colspan="4" class="muted"><CornerLeftUp class="fi" /> ..</td></tr>
+          <tr v-for="e in entries" :key="e.name" class="clickable" :class="{ into: e.dir && into === join(e.name), moving: moving?.path === path && moving.names.includes(e.name) }"
+            draggable="true" v-on="e.dir ? dropInto(join(e.name)) : {}" @dragstart="startMove($event, e)" @dragend="endMove" @click="openEntry(e)">
             <td @click.stop><input type="checkbox" :checked="selected.has(e.name)" @change="toggle(e.name)" /></td>
             <td>
               <div class="row" style="gap: 9px">
@@ -61,6 +62,7 @@
       </table>
       <div v-if="dragOver" class="dropmask"><Upload /> {{ $t('Upuść, aby wgrać do /{path}', { path }) }}</div>
     </div>
+    <div ref="dragLabel" class="drag-label" aria-hidden="true" />
 
     <Modal :open="!!editor" :title="editor?.path" width="min(1100px, 96vw)" @close="closeEditor">
       <textarea v-if="editor" ref="ta" v-model="editor.content" class="editor" spellcheck="false" @keydown="editorKey" />
@@ -82,6 +84,7 @@ import { computed, inject, nextTick, onMounted, onUnmounted, reactive, ref, watc
 import { HardDrive, ChevronRight, Trash2, FolderPlus, FilePlus, Upload, Download, Loader2, CornerLeftUp, Folder, FileText, FileCode2, FileArchive, FileImage, File, Coffee, PackageOpen, PenLine, Save, Settings, RefreshCw } from 'lucide-vue-next'
 import Modal from '../../components/Modal.vue'
 import { api, download, uploadWithProgress } from '../../api'
+import { t } from '../../i18n'
 import { confirmDialog, toast, toastError } from '../../store'
 import { formatBytes, formatDate } from '../../utils'
 
@@ -101,6 +104,7 @@ const prompt = reactive({ open: false, title: '', value: '', ok: () => {} })
 
 const enc = encodeURIComponent
 const crumbs = computed(() => (path.value ? path.value.split('/') : []))
+const crumbPath = (i) => crumbs.value.slice(0, i + 1).join('/')
 const parent = computed(() => crumbs.value.slice(0, -1).join('/'))
 const join = (n) => (path.value ? `${path.value}/${n}` : n)
 const allChecked = computed(() => entries.value.length && selected.value.size === entries.value.length)
@@ -316,6 +320,54 @@ for (const [ev, fn] of [['drop', endDrag], ['dragend', endDrag], ['dragleave', o
   onUnmounted(() => window.removeEventListener(ev, fn))
 }
 onUnmounted(() => clearTimeout(dragWatchdog))
+
+// Moving entries inside the server: drag a row onto a folder, ".." or the path at the top. Dragging a
+// ticked row takes every ticked one along. The own data type keeps these drags apart from files dragged
+// in from the computer (uploads above) and from a panel open in another browser tab.
+const MOVE_TYPE = 'application/x-varden-move'
+const moving = ref(null) // { path, names }
+const into = ref(null) // folder under the pointer that would take them
+const dragLabel = ref(null) // what the pointer carries
+
+function startMove(ev, e) {
+  const names = selected.value.has(e.name) ? [...selected.value] : [e.name]
+  moving.value = { path: path.value, names }
+  ev.dataTransfer.effectAllowed = 'move'
+  ev.dataTransfer.setData(MOVE_TYPE, id)
+  dragLabel.value.textContent = names.length > 1 ? t('Zaznaczone: {n}', { n: names.length }) : e.name
+  ev.dataTransfer.setDragImage(dragLabel.value, -12, -8)
+}
+function endMove() { moving.value = null; into.value = null }
+function canMoveTo(dest) {
+  const { path: from, names } = moving.value
+  if (dest === from) return false
+  return !names.some((n) => { const p = from ? `${from}/${n}` : n; return dest === p || dest.startsWith(`${p}/`) })
+}
+const isMove = (ev) => moving.value && ev.dataTransfer.types.includes(MOVE_TYPE)
+const dropInto = (dest) => ({
+  dragover(ev) {
+    if (!isMove(ev) || !canMoveTo(dest)) return
+    ev.preventDefault()
+    ev.dataTransfer.dropEffect = 'move'
+    into.value = dest
+  },
+  dragleave(ev) { if (into.value === dest && !ev.currentTarget.contains(ev.relatedTarget)) into.value = null },
+  drop(ev) {
+    if (!isMove(ev) || !canMoveTo(dest)) return // files from the computer are handled by the card
+    ev.preventDefault()
+    ev.stopPropagation()
+    const { path: from, names } = moving.value
+    endMove() // the dragged row leaves the list, so its own dragend may never arrive
+    move(from, names, dest)
+  },
+})
+async function move(from, names, dest) {
+  try {
+    await api.post(`/servers/${id}/files/move`, { paths: names.map((n) => (from ? `${from}/${n}` : n)), dest })
+    toast(t('Przeniesiono do /{path}', { path: dest }), 'success', 2500)
+    load()
+  } catch (e) { toastError(e) }
+}
 </script>
 <style scoped>
 .toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 10px; flex-wrap: wrap; }
@@ -327,6 +379,11 @@ onUnmounted(() => clearTimeout(dragWatchdog))
 .files { position: relative; overflow: hidden; }
 .files.over { border-color: var(--accent); }
 .clickable { cursor: pointer; }
+.moving { opacity: 0.45; }
+.table tbody tr.into td, .crumb.into { background: var(--accent-soft); color: var(--accent); }
+.table tbody tr.into { outline: 1px solid var(--accent); outline-offset: -1px; }
+.crumb.into { box-shadow: inset 0 0 0 1px var(--accent); }
+.drag-label { position: fixed; top: -100px; left: 0; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 6px 12px; border-radius: var(--radius-sm); background: var(--accent); color: var(--accent-ink); font-size: 13px; font-weight: 600; pointer-events: none; }
 .fi { width: 17px; height: 17px; color: var(--muted); flex: none; vertical-align: -3px; }
 .fi.dir { color: var(--warn); }
 .acts { opacity: 0.35; transition: opacity 0.1s; }

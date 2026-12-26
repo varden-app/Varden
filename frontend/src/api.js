@@ -7,6 +7,11 @@ export class ApiError extends Error {
   }
 }
 
+function sessionEnded() {
+  auth.user = null
+  window.dispatchEvent(new CustomEvent('varden:unauthorized'))
+}
+
 async function request(method, url, body, { raw = false, form = false } = {}) {
   const headers = { 'X-Requested-With': 'varden' }
   let payload
@@ -18,10 +23,7 @@ async function request(method, url, body, { raw = false, form = false } = {}) {
     }
   }
   const res = await fetch('/api' + url, { method, headers, body: payload, credentials: 'same-origin' })
-  if (res.status === 401 && !url.startsWith('/auth')) {
-    auth.user = null
-    window.dispatchEvent(new CustomEvent('varden:unauthorized'))
-  }
+  if (res.status === 401 && !url.startsWith('/auth')) sessionEnded()
   if (!res.ok) {
     let msg = res.statusText
     try {
@@ -54,6 +56,7 @@ export function uploadWithProgress(url, formData, onProgress) {
     xhr.onload = () => {
       let data = null
       try { data = JSON.parse(xhr.responseText) } catch {}
+      if (xhr.status === 401) sessionEnded()
       if (xhr.status >= 200 && xhr.status < 300) resolve(data)
       else reject(new ApiError(data?.detail || `Błąd ${xhr.status}`, xhr.status))
     }

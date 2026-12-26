@@ -69,8 +69,8 @@
           <span class="col-m num small"><b>{{ s.players_online }}</b><span class="muted">/{{ s.max_players }}</span></span>
           <span class="col-m num small">{{ s.state === 'online' ? Math.round(s.cpu) + '%' : '–' }}</span>
           <div class="col-ram">
-            <div class="tiny muted num" style="text-align: right">{{ s.mem ? formatBytes(s.mem) : '–' }} / {{ formatMB(s.max_ram_mb) }}</div>
-            <Meter :value="s.mem / (s.max_ram_mb * 1048576 * 1.15)" />
+            <div class="tiny muted num" style="text-align: right">{{ usedMem(s) ? formatBytes(usedMem(s)) : '–' }} / {{ formatMB(s.max_ram_mb) }}</div>
+            <Meter :value="memShare(s)" />
           </div>
           <div class="row" style="gap: 4px" @click.stop>
             <button v-if="['offline', 'crashed'].includes(s.state)" class="btn sm icon" :title="$t('Start')" :disabled="!s.installed" @click="power(s, 'start')"><Play /></button>
@@ -93,7 +93,7 @@ import ServerCard from '../components/ServerCard.vue'
 import { api } from '../api'
 import { fleet, refreshFleet } from '../servers'
 import { toast, toastError } from '../store'
-import { ENGINE_META, compact, copyText, formatBytes, formatMB, stateTone } from '../utils'
+import { ENGINE_META, compact, copyText, formatBytes, formatMB, memShare, stateTone, usedMem } from '../utils'
 
 const read = (k, d) => { try { return localStorage.getItem(k) || d } catch { return d } }
 const view = ref(read('varden-dash-view', 'grid'))

@@ -19,7 +19,7 @@
         <span><i class="sw other" /> {{ $t('inne serwery {v}', { v: formatMB(otherMb) }) }}</span>
         <span><i class="sw mine" /> {{ $t('ten serwer {v}', { v: formatMB(max) }) }}</span>
         <span class="spacer" />
-        <span>{{ $t('dostępne: {v}', { v: formatMB(totalMb) }) }}</span>
+        <span>{{ $t('łącznie: {v}', { v: formatMB(totalMb) }) }}</span>
       </div>
       <div v-if="overcommit" class="callout warn small" style="margin-top: 6px">
         <AlertTriangle />{{ $t('Suma przydziałów przekracza pamięć hosta/kontenera – serwery mogą zostać zabite przez OOM.') }}

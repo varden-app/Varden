@@ -263,11 +263,14 @@ class WebDAVStorage(Storage):
     def _u(self, key: str) -> str:
         return self.base + quote(key.lstrip("/"))
 
-    async def _req(self, method: str, url: str, ok=(200, 201, 204, 207), **kw) -> httpx.Response:
+    async def _send(self, method: str, url: str, **kw) -> httpx.Response:
         try:
-            r = await self.http.request(method, url, **kw)
-        except httpx.HTTPError as exc:
-            raise StorageError(f"WebDAV: {exc}") from exc
+            return await self.http.request(method, url, **kw)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise StorageError(f"WebDAV: {str(exc) or type(exc).__name__}") from exc
+
+    async def _req(self, method: str, url: str, ok=(200, 201, 204, 207), **kw) -> httpx.Response:
+        r = await self._send(method, url, **kw)
         if r.status_code == 404 and method in ("GET", "DELETE", "PROPFIND"):
             raise FileNotFoundError(url)
         if r.status_code in (401, 403):
@@ -279,7 +282,7 @@ class WebDAVStorage(Storage):
     async def _ensure_base(self) -> None:
         if getattr(self, "_base_ok", False):
             return
-        r = await self.http.request("MKCOL", self.base)
+        r = await self._send("MKCOL", self.base)
         if r.status_code in (401, 403):
             raise StorageError("WebDAV: odmowa dostępu – sprawdź login i hasło (w Nextcloud użyj hasła aplikacji)")
         if r.status_code == 409:
@@ -292,7 +295,7 @@ class WebDAVStorage(Storage):
         path = ""
         for p in parts:
             path += p + "/"
-            r = await self.http.request("MKCOL", self._u(path))
+            r = await self._send("MKCOL", self._u(path))
             if r.status_code not in (201, 405, 301, 302):
                 if r.status_code in (401, 403):
                     raise StorageError("WebDAV: odmowa dostępu – sprawdź login i hasło")
@@ -323,8 +326,8 @@ class WebDAVStorage(Storage):
                 with open(dest, "wb") as fh:
                     async for chunk in r.aiter_bytes(CHUNK):
                         fh.write(chunk)
-        except httpx.HTTPError as exc:
-            raise StorageError(f"WebDAV: {exc}") from exc
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise StorageError(f"WebDAV: {str(exc) or type(exc).__name__}") from exc
 
     async def delete(self, key: str) -> None:
         try:

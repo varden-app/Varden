@@ -22,9 +22,10 @@
         <div class="tiny muted">{{ $t('100% = 1 rdzeń · host ma {n}', { n: cpuCount }) }}</div>
       </div>
       <div class="card tile">
-        <div class="tl"><MemoryStick /> {{ $t('Pamięć procesu') }}</div>
-        <div class="tv num">{{ running && s.mem ? formatBytes(s.mem) : '—' }}</div>
-        <Meter :value="s.mem / (s.max_ram_mb * 1048576 * 1.15)" />
+        <div class="tl"><MemoryStick /> {{ s.mem && s.heap == null ? $t('Pamięć procesu') : $t('Używana pamięć') }}</div>
+        <div class="tv num">{{ running && usedMem(s) ? formatBytes(usedMem(s)) : '—' }}<small> / {{ formatMB(s.max_ram_mb) }}</small></div>
+        <Meter :value="memShare(s)" />
+        <div v-if="running && s.mem && s.heap != null" class="tiny muted" :title="$t('Java trzyma przydzieloną pamięć w rezerwie, nawet gdy serwer jej nie potrzebuje. Używana pamięć to dane, które zostały po ostatnim oczyszczaniu pamięci (GC).')">{{ $t('zarezerwowane przez Javę: {v}', { v: formatBytes(s.mem) }) }}</div>
       </div>
     </div>
 
@@ -35,7 +36,7 @@
       </div>
       <div class="card">
         <div class="card-head"><h3>{{ $t('Zużycie pamięci') }}</h3><span class="tiny muted">{{ $t('limit sterty {v}', { v: formatMB(s.max_ram_mb) }) }}</span></div>
-        <div class="card-body"><AreaChart :points="memPts" :window="windowSec" :max="s.max_ram_mb * 1048576 * 1.2" color="var(--chart-2)" :format="(v) => formatBytes(v)" /></div>
+        <div class="card-body"><AreaChart :points="memPts" :window="windowSec" :max="s.max_ram_mb * 1048576 * (s.heap == null ? 1.2 : 1.05)" color="var(--chart-2)" :format="(v) => formatBytes(v)" /></div>
       </div>
     </div>
 
@@ -81,7 +82,7 @@ import AreaChart from '../../components/AreaChart.vue'
 import Meter from '../../components/Meter.vue'
 import { api } from '../../api'
 import { usePlayerPings, pingClass } from '../../pings'
-import { ENGINE_META, STATE, ansiToHtml, formatBytes, formatDuration, formatMB } from '../../utils'
+import { ENGINE_META, STATE, ansiToHtml, formatBytes, formatDuration, formatMB, memShare, usedMem } from '../../utils'
 
 const live = inject('live')
 const s = computed(() => live.summary)
@@ -95,7 +96,7 @@ const windowSec = 900
 const windowLabel = '15 min'
 const stateText = computed(() => STATE[s.value.state]?.label || s.value.state)
 const cpuPts = computed(() => live.stats.map((p) => ({ t: p.t, v: p.cpu })))
-const memPts = computed(() => live.stats.map((p) => ({ t: p.t, v: p.mem })))
+const memPts = computed(() => live.stats.map((p) => ({ t: p.t, v: usedMem(p) })))
 const tail = computed(() => live.console.slice(-14))
 let t
 onMounted(async () => {

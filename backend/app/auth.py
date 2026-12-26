@@ -171,7 +171,7 @@ def verify_token(token: str | None) -> str | None:
         return None
     payload, sig = token.rsplit(".", 1)
     expected = hmac.new(_secret(), payload.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
+    if not hmac.compare_digest(sig.encode(), expected.encode()):  # bytes: a forged cookie may hold any character
         return None
     try:
         data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))

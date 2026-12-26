@@ -6,6 +6,7 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -80,20 +81,55 @@ def _notify_server_mutation(path: str) -> None:
         api.notify_files_changed(inst)
 
 
+# The only writes open to visitors who are not signed in.
+_PUBLIC_WRITE_RE = re.compile(r"^/api/(?:auth/(?:setup|login|logout)|public/servers/[^/]+/start)$")
+_PUBLIC_BODY_LIMIT = 16 * 1024
+
+
+def _refuse_before_body(request: Request, path: str) -> JSONResponse | None:
+    """Refuse a write nobody is entitled to before its body is read.
+
+    FastAPI parses the body first and runs the login check of the endpoint second, so without this
+    an anonymous upload would be received and written to the disk in full before the 401."""
+    if not _PUBLIC_WRITE_RE.match(path):
+        if auth.verify_token(request.cookies.get(auth.COOKIE)):
+            return None
+        return JSONResponse({"detail": "Wymagane logowanie"}, status_code=401)
+    size = request.headers.get("content-length", "0")
+    if "transfer-encoding" in request.headers or not size.isdecimal() or int(size) > _PUBLIC_BODY_LIMIT:
+        return JSONResponse({"detail": "Zapytanie jest za duże"}, status_code=413)
+    return None
+
+
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
-    # CSRF protection: state-changing API calls must carry a custom header, which browsers
-    # never attach to cross-site form posts and which CORS blocks for foreign origins.
-    if request.url.path.startswith("/api/") and request.method not in ("GET", "HEAD", "OPTIONS"):
+    path = request.scope["path"]
+    writes = request.method not in ("GET", "HEAD", "OPTIONS")
+    if path.startswith("/api/") and writes:
+        # CSRF protection: state-changing API calls must carry a custom header, which browsers
+        # never attach to cross-site form posts and which CORS blocks for foreign origins.
         if request.headers.get("x-requested-with") != "varden":
             return JSONResponse({"detail": "Brak nagłówka X-Requested-With"}, status_code=403)
+        if refused := _refuse_before_body(request, path):
+            return refused
     response = await call_next(request)
-    if response.status_code < 400 and request.method not in ("GET", "HEAD", "OPTIONS"):
-        _notify_server_mutation(request.url.path)
+    if response.status_code < 400 and writes:
+        _notify_server_mutation(path)
+    if path.startswith("/map/"):
+        response.headers.update(api.MAP_HEADERS)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
     return response
+
+
+@app.exception_handler(httpx.HTTPError)
+@app.exception_handler(net.DownloadError)
+async def upstream_error(request: Request, exc: Exception):
+    """Modrinth, Mojang, Adoptium… refused or did not answer: a message instead of an internal error."""
+    status, detail = net.explain(exc)
+    log.warning("%s %s: %s", request.method, request.scope["path"], detail)
+    return JSONResponse({"detail": detail}, status_code=status)
 
 
 app.include_router(api.router)

@@ -34,6 +34,7 @@
   </div>
 </template>
 <script setup>
+import { watch } from 'vue'
 import RamPicker from './RamPicker.vue'
 import CpuPicker from './CpuPicker.vue'
 import DiskPicker from './DiskPicker.vue'
@@ -41,7 +42,14 @@ import DomainAddon from './DomainAddon.vue'
 import { slugify } from '../utils'
 const props = defineProps({ modelValue: Object, settings: Object, sys: Object })
 const emit = defineEmits(['update:modelValue'])
-const set = (k, v) => emit('update:modelValue', { ...props.modelValue, [k]: v })
+// One click may set two fields (RamPicker: the maximum and, when it is now too high, the minimum). The
+// props change only on the next render, so the second call has to build on the first, not on the props.
+let latest = props.modelValue
+watch(() => props.modelValue, (v) => (latest = v), { flush: 'sync' })
+function set(k, v) {
+  latest = { ...latest, [k]: v }
+  emit('update:modelValue', latest)
+}
 </script>
 <style scoped>
 .eula { display: flex; gap: 10px; align-items: center; padding: 11px 14px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); cursor: pointer; font-size: 13px; }

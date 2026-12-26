@@ -26,7 +26,8 @@ from . import java as javamod
 from . import players as playersmod
 from . import playerstats
 from . import providers
-from .config import INTERNAL_MAP_PORT_START, INTERNAL_PORT_START, INTERNAL_VOICE_PORT_START, PANEL_DIR, PROXY_PORT, SERVERS_DIR, VOICE_PORT
+from .config import INTERNAL_MAP_PORT_START, INTERNAL_PORT_START, INTERNAL_VOICE_PORT_START, PANEL_DIR, PROXY_PORT, SERVERS_DIR, TMP_DIR, VOICE_PORT
+from .heap import HeapLog
 from .models import PanelSettings, ServerConfig
 from .properties import read_properties, update_properties
 from .store import JsonStore
@@ -34,6 +35,7 @@ from .store import JsonStore
 log = logging.getLogger("varden")
 
 DEFAULT_ICON = Path(__file__).resolve().parent / "assets" / "server-icon.png"
+BACKUP_RETRY = 3600  # seconds before a failed scheduled backup is tried again
 BACKEND_HOST = "127.0.0.1"  # game servers listen on loopback only; players reach them through the proxy
 
 
@@ -227,6 +229,10 @@ def jvm_flags(preset: str, max_ram_mb: int, java_feature: int | None) -> list[st
     return flags
 
 
+def heap_log(sid: str) -> HeapLog:
+    return HeapLog(TMP_DIR / "gc" / f"{sid}.log")
+
+
 class ServerError(RuntimeError):
     pass
 
@@ -256,6 +262,7 @@ class ServerInstance:
         self._tasks: set[asyncio.Task] = set()
         self._props_cache: tuple[float, dict] | None = None
         self._last_daily_restart: str | None = None
+        self._backup_tried_at = 0.0  # last scheduled backup, also a failed one
         self.empty_since: float | None = None  # for idle auto-shutdown
         self._disk_over_since: float | None = None  # running over the disk limit since (grace period)
         self._start_seq = 0
@@ -264,6 +271,7 @@ class ServerInstance:
         self._map_render = None
         self._chunky = None
         self._cpu_limiter: cpulimit.CpuLimitHandle | None = None
+        self._heap_log = heap_log(cfg.id)
         self._proxy_players: dict[str, list] = {}  # lowercase name -> [name, open connections, since]
         self._chat_log_sig: tuple | None = None
         self._chat_rot_sig: tuple | None = None
@@ -762,6 +770,7 @@ class ServerInstance:
             "online_mode": props.get("online-mode", "true") == "true",
             "cpu": last["cpu"] if last else 0,
             "mem": last["mem"] if last else 0,
+            "heap": last["heap"] if last else None,
             "max_ram_mb": self.cfg.java.max_ram_mb,
             "cpu_limit_percent": self.cfg.java.cpu_limit_percent,
             "disk_limit_mb": self.cfg.java.disk_limit_mb,
@@ -786,6 +795,8 @@ class ServerInstance:
             raise ServerError("Zatrzymaj serwer przed instalacją")
         if self.state == "installing":
             raise ServerError("Instalacja już trwa")
+        if self.restoring:
+            raise ServerError("Trwa przywracanie kopii zapasowej – poczekaj, aż się zakończy")
         self.set_state("installing")
         self.spawn(self._install(eula, prepare))
 
@@ -953,7 +964,13 @@ class ServerInstance:
         raise ServerError(f"W folderze serwera jest kilka plików .jar ({', '.join(jars)}) – wybierz silnik w zakładce Java")
 
     # ------------------------------------------------------------ lifecycle
-    def build_command(self, java: Path | str, java_feature: int | None) -> list[str]:
+    @property
+    def restoring(self) -> bool:
+        backups = getattr(self.m, "backups", None)
+        return backups is not None and backups.restoring(self.cfg.id)
+
+    def build_command(self, java: Path | str, java_feature: int | None, panel_flags: list[str] | None = None) -> list[str]:
+        """`panel_flags`: JVM flags the panel adds for its own monitoring (not part of the owner's setup)."""
         j = self.cfg.java
         if not self.cfg.launch:
             raise ServerError("Serwer nie jest zainstalowany")
@@ -963,6 +980,7 @@ class ServerInstance:
         cmd = [str(java), f"-Xms{xms}M", f"-Xmx{j.max_ram_mb}M"]
         cmd += jvm_flags(j.flags_preset, j.max_ram_mb, java_feature)
         cmd += cpulimit.jvm_cpu_flags(j.cpu_limit_percent)
+        cmd += panel_flags or []
         cmd += ["-Dterminal.jline=false", "-Dterminal.ansi=true", "-Dlog4j2.formatMsgNoLookups=true",
                 "-Dfile.encoding=UTF-8", "-Djava.awt.headless=true"]
         try:
@@ -986,6 +1004,8 @@ class ServerInstance:
                 return
             if self.state == "installing":
                 raise ServerError("Trwa instalacja")
+            if self.restoring:
+                raise ServerError("Trwa przywracanie kopii zapasowej – poczekaj, aż się zakończy")
             if not self.cfg.installed:
                 raise ServerError("Serwer nie jest zainstalowany")
             eula = self.dir / "eula.txt"
@@ -1049,7 +1069,7 @@ class ServerInstance:
                 required = self.cfg.required_java or await providers.required_java(self.cfg.mc_version)
                 feature, java = await javamod.ensure_java(self.cfg.java.version or required, self.panel_log)
                 self.java_feature = feature
-                cmd = self.build_command(java, feature)
+                cmd = self.build_command(java, feature, self._heap_log.prepare(feature, self.cfg.java.extra_jvm_args))
                 if self.cfg.java.cpu_limit_percent:
                     self.panel_log(
                         f"Uruchamianie serwera (Java {feature}, RAM {self.cfg.java.min_ram_mb}–{self.cfg.java.max_ram_mb} MB, "
@@ -1448,7 +1468,7 @@ class ServerInstance:
 
     def request_start(self) -> bool:
         """Called by the proxy for start-on-join."""
-        if self.cfg.start_on_join and self.cfg.installed and self.state in ("offline", "crashed"):
+        if self.cfg.start_on_join and self.cfg.installed and self.state in ("offline", "crashed") and not self.restoring:
             self.panel_log("Gracz próbuje dołączyć – uruchamiam serwer (start on join).")
             self.spawn(self.start())
             return True
@@ -1462,12 +1482,18 @@ class ServerInstance:
             with self._ps.oneshot():
                 cpu = self._ps.cpu_percent(None)
                 mem = self._ps.memory_info().rss
+            launcher = False
             for child in self._ps.children(recursive=True):
                 with contextlib.suppress(psutil.Error):
                     mem += child.memory_info().rss
+                    launcher = launcher or child.name().lower().startswith("java")
         except psutil.Error:
             return
-        point = {"t": time.time(), "cpu": round(cpu, 1), "mem": mem}
+        # "mem" is what the process holds – with Aikar's flags the whole heap, from the first second –
+        # and "heap" what the server uses of it. A launcher JAR runs the server in a second JVM, whose
+        # heap the log of the first one says nothing about.
+        heap = None if launcher else self._heap_log.read()
+        point = {"t": time.time(), "cpu": round(cpu, 1), "mem": mem, "heap": heap}
         self.stats.append(point)
         self.broadcast({"type": "stats", "point": point, "players": len(self.online)})
 
@@ -1568,12 +1594,18 @@ class Manager:
         # The default server (for bare IPs and unknown hostnames) is only ever chosen by the owner.
         return inst
 
+    def _refuse_when_backing_up(self, sid: str) -> None:
+        if self.backups and self.backups.busy(sid):
+            raise ServerError("Trwa operacja na kopii zapasowej tego serwera – poczekaj, aż się zakończy")
+
     async def delete(self, sid: str, delete_backups: bool = True) -> None:
         inst = self.get(sid)
         if inst.state == "installing":
             raise ServerError("Poczekaj na zakończenie instalacji")
+        self._refuse_when_backing_up(sid)
         if inst.running:
             await inst.stop()
+            self._refuse_when_backing_up(sid)  # a scheduled one may have begun while the server was stopping
         self.instances.pop(sid, None)
         self.servers_store.data.pop(sid, None)
         self.servers_store.save()
@@ -1585,6 +1617,7 @@ class Manager:
         from . import files as filesmod
         filesmod.forget(inst.dir)
         disklimit.forget(inst.dir)
+        heap_log(sid).remove()
         playerstats.forget(inst.dir)
         (PANEL_DIR / "players" / f"{sid}.json").unlink(missing_ok=True)
         if delete_backups and self.backups:
@@ -1657,6 +1690,17 @@ class Manager:
                 except Exception:
                     log.exception("map render tick failed for %s", inst.cfg.id)
 
+    def _backup_due(self, inst: ServerInstance, now: float) -> bool:
+        b = inst.cfg.backup
+        if (not b.enabled or not inst.cfg.installed or inst.state == "installing" or not self.backups
+                or self.backups.busy(inst.cfg.id)):
+            return False
+        every = b.interval_hours * 3600
+        if now - (inst.cfg.last_backup_at or inst.cfg.created_at) < every:
+            return False
+        # A failed backup does not move last_backup_at: try again, but not on every scheduler round.
+        return now - inst._backup_tried_at >= min(every, BACKUP_RETRY)
+
     async def _scheduler(self) -> None:
         while True:
             await asyncio.sleep(30)
@@ -1665,10 +1709,8 @@ class Manager:
             today = time.strftime("%Y-%m-%d")
             for inst in list(self.instances.values()):
                 try:
-                    b = inst.cfg.backup
-                    if (b.enabled and inst.cfg.installed and inst.state != "installing" and self.backups
-                            and not self.backups.busy(inst.cfg.id)
-                            and now - (inst.cfg.last_backup_at or inst.cfg.created_at) >= b.interval_hours * 3600):
+                    if self._backup_due(inst, now):
+                        inst._backup_tried_at = now
                         inst.spawn(self.backups.create(inst, note="Automatyczna kopia", auto=True))
                     if inst._map_render is not None:
                         inst._map_render.tick(now)
